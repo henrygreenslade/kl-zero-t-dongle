@@ -1,0 +1,134 @@
+#!/usr/bin/python3 -I
+"""kl-recover - runs BEFORE the stick is handed to the roaster (ExecStartPre of kl-msc, before kl-fat-clean).
+
+If kl-sassi was rewriting a log when the power went, the journal exists (STATE/rewrite-journal.json).
+Then: fsck.fat -a on the image, mount, and the log becomes EITHER the original OR the complete new version, never half:
+  - the log matches (sha256) the original or the new one -> left as it is
+  - else, if .old~ is the original -> it goes back in place
+  - else -> the copy of the original from the Pi's SD card (STATE/orig/) is written
+Removes .tmp~/.old~, unmounts, removes the journal. Without a journal it does nothing (a few ms).
+Never fails towards systemd (exit 0): the stick has to be handed to the roaster either way.
+"""
+import hashlib, json, os, subprocess, sys, time
+
+IMG = os.environ.get("KL_IMG", "/var/lib/kaffelogic/nano7.img")
+STATE = os.environ.get("KL_STATE", "/var/lib/kl-sassi")
+JOURNAL = STATE + "/rewrite-journal.json"
+MNT = STATE + "/recover-mnt"
+LOG = STATE + "/kl-sassi.log"
+
+
+def log(msg):
+    line = time.strftime("%m-%d %H:%M:%S ") + "kl-recover: " + msg
+    print(line, flush=True)
+    try:
+        with open(LOG, "a") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def image_in_use():
+    """Does another process have the image open (e.g. kl-msc)? Then we leave it alone."""
+    real = os.path.realpath(IMG)
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                if os.path.realpath(f"/proc/{pid}/fd/{fd}") == real:
+                    return pid
+        except OSError:
+            continue
+    return None
+
+
+def resolve(root, rel):
+    cur = root
+    for part in rel.split("/"):
+        try:
+            hit = [n for n in os.listdir(cur) if n.lower() == part.lower()]
+        except OSError:
+            hit = []
+        cur = os.path.join(cur, hit[0] if hit else part)
+    return cur
+
+
+def fsync_write(path, data):
+    with open(path, "wb") as fh:
+        fh.write(data); fh.flush(); os.fsync(fh.fileno())
+
+
+def main():
+    if not os.path.exists(JOURNAL):
+        return
+    try:
+        j = json.load(open(JOURNAL))
+        orig = open(j["orig"], "rb").read()
+    except (OSError, ValueError, KeyError) as e:
+        log(f"journal/copy unreadable ({e}) - leaving the image as it is"); return
+    if sha(orig) != j["orig_sha"]:
+        log("the copy of the original log does not match the journal - leaving the image as it is"); return
+    pid = image_in_use()
+    if pid:
+        log(f"the image is open by process {pid} - not now"); return
+    log(f"journal found for {j['path']} - checking/restoring")
+    for tool in ("/usr/local/sbin/fsck.fat", "/usr/sbin/fsck.fat", "/sbin/fsck.fat"):
+        if os.path.exists(tool):
+            r = subprocess.run([tool, "-a", "-w", IMG], capture_output=True, text=True)
+            log(f"fsck.fat -a → {r.returncode}: " + " | ".join(r.stdout.strip().splitlines()[-3:]))
+            break
+    else:
+        log("fsck.fat not installed - continuing without it")
+    os.makedirs(MNT, exist_ok=True)
+    r = subprocess.run(["mount", "-o", "loop,rw,tz=UTC,shortname=mixed,utf8,flush", IMG, MNT], capture_output=True, text=True)
+    if r.returncode:
+        log("mount failed: " + r.stderr.strip()); return
+    try:
+        p = resolve(MNT, j["path"])
+        cur = open(p, "rb").read() if os.path.isfile(p) else None
+        old = open(p + ".old~", "rb").read() if os.path.isfile(p + ".old~") else None
+        if cur is not None and sha(cur) == j["new_sha"]:
+            what = "the new log is complete - kept"
+        elif cur is not None and sha(cur) == j["orig_sha"]:
+            what = "the log is the original - kept"
+        elif old is not None and sha(old) == j["orig_sha"]:
+            if cur is not None:
+                os.remove(p)
+            os.rename(p + ".old~", p)
+            what = "original restored from .old~"
+        else:
+            st = os.stat(p) if cur is not None else None
+            fsync_write(p, orig)
+            if st:
+                os.utime(p, (st.st_atime, st.st_mtime))
+            what = "original restored from the Pi's copy"
+        for x in (p + ".tmp~", p + ".old~"):
+            if os.path.exists(x):
+                os.remove(x)
+        os.sync()
+        log(what)
+    except OSError as e:
+        log(f"restore error: {e}")
+    finally:
+        for _ in range(5):
+            if subprocess.run(["umount", MNT], capture_output=True).returncode == 0:
+                break
+            time.sleep(0.5)
+        else:
+            log("umount failed"); return
+    os.remove(JOURNAL)
+    os.sync()
+    log("done, journal removed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:                          # never fail towards systemd
+        log(f"unexpected error: {type(e).__name__}: {e}")
+    sys.exit(0)

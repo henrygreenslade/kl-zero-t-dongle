@@ -8,6 +8,8 @@ Conflicts=shutdown.target
 Before=shutdown.target
 
 [Service]
+# if the power went while kl-sassi was rewriting a log: fsck + restore (no journal: nothing). "-" = never fails
+ExecStartPre=-/usr/local/bin/kl-recover
 ExecStartPre=/usr/local/bin/kl-fat-clean
 ExecStart=/usr/bin/python3 -I /usr/local/bin/kl-msc.py
 Restart=on-failure

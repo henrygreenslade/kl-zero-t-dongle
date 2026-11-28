@@ -68,7 +68,8 @@ Keeping the connection:
 non-final part with `KL*1`. `seq` starts at 1. Payload per packet before base64:
 `(max_packet − 57 − len(path)) * 3 // 4` bytes.
 
-**Outcome codes.** `0` ok, `3` not found, `30` denied, `50` cannot save, `101` sequence error, `103` busy.
+**Outcome codes.** `0` ok, `3` not found, `30` denied, `50` cannot save, `101` sequence error, `103` busy,
+`104` invalid stage (Studio then says "You must be roasting to …").
 
 **Directory listing.** Lines separated by `\r`, columns by TAB: `mode` (space = file, `>` = directory), name,
 date, size.
@@ -79,10 +80,23 @@ date, size.
 
 - operational status (9): `sassi_file_lock` (`0` = unlocked; anything else and Studio does not sync),
   `default_profile`, `profile_pack_version`
-- system (3): `firmware`, `language_min`
+- system (3): `firmware`, `language_min`, `features`. **(Studio)** `features` is read only by the *Activate
+  features* dialog, as an integer mask of activated extras; it does not enable anything in the live view. `kl-sassi`
+  does not send it.
 - file system (4): `used`, `size`
 
 "Roaster preferences" in Studio uses INFO 101 answered by the roaster itself, which a stick cannot do.
+
+**ACTION codes (Studio).** `4` connection control, `100` load profile, `101` set log number, `102` record event,
+`103` stop roasting, `104`/`105` enable/disable feature, `106` load profile pack, `107` fan calibration,
+`108` load language, `109` set preference, `110` file system clean-up, `151`/`152` (bridge) WiFi credentials /
+refresh scan. On the older board only `4`, `110` and `102` (see below) can be answered meaningfully.
+
+**Marks from Studio (Studio).** The buttons are in the **Phases** panel of the log view (tick *Phases* at the bottom
+of the window) and only require a connection. Each sends ACTION `102` with data = `0` colour change, `1` first
+crack, `2` first crack end, `3` second crack, `4` second crack end; *End roast now* sends ACTION `103`. On `0` Studio
+draws nothing by itself: the mark has to come back in the live log as a line `!first_crack:<seconds>`. On `104`
+it shows "You must be roasting to record …".
 
 ## Folder sync (Studio)
 
@@ -100,11 +114,19 @@ date, size.
 The roaster writes the `.klog` **incrementally** during the roast: one line per second, a `WRITE(10)` roughly every
 0.5 s (the data sector and the directory entry with the new file size). `kl-sassi` uses that:
 
-1. A `WRITE(10)` in the last 20 s and the newest `logNNNN.klog` growing → NOTIFY_STATUS code 6 (busy).
+1. A `WRITE(10)` recently and the newest `logNNNN.klog` growing → NOTIFY_STATUS code 6 (busy).
 2. NOTIFY_FILE (32) with the whole file so far — the first part must start with `log_file_name:` — then only new
    complete lines.
-3. 20 s without writes → NOTIFY_STATUS code 7 with the log path. The path must be the same string as in the
-   NOTIFY_FILE packets, otherwise Studio does not open the final log.
+3. 10 s without writes → `kl-sassi` finishes the log (roast date, marks; see the README), then NOTIFY_STATUS code 7
+   with the log path. The path must be the same string as in the NOTIFY_FILE packets, otherwise Studio does not
+   open the final log.
+
+**Roast date and marks in the log (measured on our logs).** A roaster with a clock writes
+`roast_date:DD/MM/YYYY HH:MM:SS UTC` in the header before `time_jump:`, and Studio reads that line (its *Roast date*
+column). The roaster's own `!first_crack:<s>` sits after the data line that was current when the button was pressed,
+8.5–9.5 s earlier than that line, and is followed by `!development_percent` after `!roast_end`. Rebuilding 146 of our
+logs from copies with those lines removed put first crack after the same data line in 142 and one line (1 s) later
+in 4.
 
 Studio displayed the live graph when it connected in the middle of a roast. A new connection during a roast
 receives the whole file again.

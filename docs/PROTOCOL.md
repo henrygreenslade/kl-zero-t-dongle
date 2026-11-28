@@ -115,8 +115,12 @@ The roaster writes the `.klog` **incrementally** during the roast: one line per 
 0.5 s (the data sector and the directory entry with the new file size). `kl-sassi` uses that:
 
 1. A `WRITE(10)` recently and the newest `logNNNN.klog` growing → NOTIFY_STATUS code 6 (busy).
-2. NOTIFY_FILE (32) with the whole file so far — the first part must start with `log_file_name:` — then only new
-   complete lines.
+2. NOTIFY_FILE (32) with the whole file so far — the first part must start with `log_file_name:` — then each new
+   line in **its own packet, without the newline**. **(Studio)** Studio looks for events (`!first_crack:` etc.) in
+   the live view by splitting each packet at `\r` and checking whether a line starts with `!`; with several
+   `\n`-separated lines in one packet, an event behind a data line is drawn neither in the graph nor in the Phases
+   panel (the final log is still complete). **(measured)** Before this was fixed, a first crack pressed on the
+   roaster did not appear in Studio's live view.
 3. 10 s without writes → `kl-sassi` finishes the log (roast date, marks; see the README), then NOTIFY_STATUS code 7
    with the log path. The path must be the same string as in the NOTIFY_FILE packets, otherwise Studio does not
    open the final log.

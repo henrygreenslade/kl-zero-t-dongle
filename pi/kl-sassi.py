@@ -903,11 +903,21 @@ class Session:
         if m:
             LIVE.update(t=float(m.group(1)), at=now)
         mk = lambda oc, seq, b: (path, oc, "", seq, b)
-        if self.send_multi(NOTIFY_FILE, chunk, mk, path):
+        if self.live["sent"] == 0:
+            # initial dump: the whole file in one transfer
+            if not self.send_multi(NOTIFY_FILE, chunk, mk, path):
+                return
             self.live["sent"] = end
-            for line in self.echo:                 # the mark after the data line, as a line of its own
-                self.send_multi(NOTIFY_FILE, (line + "\n").encode(), mk, path)
-            self.echo = []
+        else:
+            # new lines: ONE per packet, without the newline, as the roaster streams them. Studio (appendNewLogData)
+            # looks for "!..." events by splitting each packet at \r: in a multi-line packet !first_crack never reached the live view
+            for ln in chunk.split(b"\n")[:-1]:
+                if ln.strip() and not self.send_multi(NOTIFY_FILE, ln, mk, path):
+                    return
+                self.live["sent"] += len(ln) + 1
+        for line in self.echo:                 # the mark after the data line, as a line of its own
+            self.send_multi(NOTIFY_FILE, line.encode(), mk, path)
+        self.echo = []
 
     def dir_signature(self):
         sig = []

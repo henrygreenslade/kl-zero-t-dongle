@@ -41,7 +41,7 @@ dongle and plug it in again *without* the button.
 [`docs/flash/`](../docs/flash/):
 
 ```
-esptool --chip esp32s3 write-flash 0x0 kldongle-1.3.0.bin
+esptool --chip esp32s3 write-flash 0x0 kldongle-1.3.1.bin
 ```
 
 Espressif's browser tool [esptool-js](https://espressif.github.io/esptool-js/) does the same: flash address `0x0`.
@@ -210,13 +210,16 @@ tools (`esptool erase-flash`): that also wipes the internal storage. The firmwar
   registers that name as its DHCP host name. Files Studio pushes outside the profile folder (such as
   `last_connection_uuid`) are kept in the dongle's flash, never on the card. Firmware files are refused.
 - **Marks from Studio** (SASSI ACTION 102, data 0-4 = colour change, first crack, first crack end, second crack,
-  second crack end): acknowledged like the roaster does (Studio only offers marking when the system info reports `features:1`,
-  as roasters with live control do), echoed as `!<event>:<seconds>` in the live stream right after the next data
+  second crack end): acknowledged like the roaster does, echoed as `!<event>:<seconds>` in the live stream right after the next data
   line (one line per packet, no newline, as the roaster streams), kept in
   RAM and written into the log in the end-of-roast rewrite. Their time is the click's log time minus 8.5 s (measured
   on a roaster with WiFi: 8.49 s, constant), placed after the data line current at the click; checked against a real
-  log by rebuilding it from a stripped copy. ACTION 103 (end roast) is refused.
+  log by rebuilding it from a stripped copy. A mark of a kind the roaster wrote itself (its first crack button) is
+  not added again. Outside a live roast, marks and *End roast now* get outcome 104, so Studio says "You must be
+  roasting to ..."; during a roast *End roast now* is refused.
 - **`!ip` profile**: written once WiFi is up, only when the address changed, and hidden from Studio.
+- **Power cut during a rewrite**: the swap is log → `.old~`, temporary file → log. If the power goes in between, the
+  next start puts the original back before the stick starts, and removes leftover temporary files.
 - **`roast_date`**: once the newest log has not grown for 5 s *and* the roaster has made no USB write for 5 s, the
   log is copied with the line inserted before `time_jump:` and swapped in by renames (the roaster's file date is
   kept); only then does Studio get "roast finished". A power cut during the swap leaves `logNNNN.klog.old~` on the

@@ -59,7 +59,7 @@ extern "C" {          // same include order as the core's SD library (sd_diskio.
 #include "mbedtls/base64.h"
 #include "webui.h"
 
-#define KLDONGLE_VERSION "1.3.0"
+#define KLDONGLE_VERSION "1.3.1"
 
 // ------------------------------------------------------------------ T-Dongle-S3 pins
 #define PIN_SD_CLK 12
@@ -102,7 +102,7 @@ enum {
 };
 // outcomes
 enum { OC_OK = 0, OC_NOT_VALID = 2, OC_NOT_FOUND = 3, OC_SYS_ERR = 4, OC_DENIED = 30, OC_CANNOT_SAVE = 50, OC_CANNOT_DELETE = 53,
-       OC_SEQ_ERR = 101, OC_BUSY = 103, OC_LAST = 128 };
+       OC_SEQ_ERR = 101, OC_BUSY = 103, OC_INVALID_STAGE = 104, OC_LAST = 128 };
 // info codes
 enum { INFO_FOLDER_UPDATED = 1, INFO_SYSTEM = 3, INFO_FILESYS = 4, INFO_BUSY = 6, INFO_NOT_BUSY = 7,
        INFO_OPSTATUS = 9, INFO_BRIDGE_STATUS = 100 };
@@ -1090,8 +1090,8 @@ class Session {
       // Default 9.9.9: newer than any release, so Studio stops offering roaster firmware updates (which cannot
       // be installed through the stick). FIRMWARE=log reports the version from the newest klog.
       String fw = cfg.firmware == "log" ? firmwareVersion() : cfg.firmware;
-      // features:1 as roasters with live control report it (Studio enables marking colour change / cracks with it)
-      String r = "model:Nano 7;features:1;serial:" + cfg.serial;
+      // No "features" key: Studio reads it as the mask of activated extras (e.g. BOOST), not as live-control support.
+      String r = "model:Nano 7;serial:" + cfg.serial;
       if (fw.length()) r += ";firmware:" + fw;
       return r;
     }
@@ -1224,7 +1224,7 @@ class Session {
       else if (code == ACT_MARK_EVENT) markEvent(g(2));
       else if (code == ACT_END_ROAST) {
         klog("Studio asked to end the roast - not possible: the roaster cannot receive commands through the stick");
-        send(T_ACTION_ACK, { g(2), String(OC_DENIED), cfg.serial });
+        send(T_ACTION_ACK, { g(2), String(live ? OC_DENIED : OC_INVALID_STAGE), cfg.serial });   // "You must be roasting to ..."
       } else {
         klog("ACTION %d data=%s -> denied (not implemented)", code, g(2).c_str());
         send(T_ACTION_ACK, { g(2), String(OC_DENIED), "" });
@@ -1248,7 +1248,7 @@ class Session {
     bool okKind = data.length() == 1 && k >= 0 && k < (int)(sizeof MARK_NAMES / sizeof MARK_NAMES[0]);
     if (!okKind || !live || !gRoasting || gLiveLastT < 0) {
       klog("mark %s refused: %s", data.c_str(), okKind ? "no live roast" : "unknown mark");
-      send(T_ACTION_ACK, { data, String(OC_DENIED), cfg.serial });
+      send(T_ACTION_ACK, { data, String(okKind ? OC_INVALID_STAGE : OC_NOT_VALID), cfg.serial });
       return;
     }
     // log time now: newest data line + time since the dongle saw it + ~0.5 s it was already old when seen
@@ -1620,6 +1620,7 @@ int rewriteFinishedLog(const String& name, uint32_t& newSize) {
   if (f_size(&gWrFil) < 14) { f_close(&gWrFil); return OC_DENIED; }
   bool inData = false, hasDate = false, hasDev = false, hasEndDate = false, inBlock = false, firstLine = true, okHead = false;
   int64_t headerAt = -1, roastEndLineEnd = -1, blockEnd = -1;
+  bool roasterHas[sizeof MARK_NAMES / sizeof MARK_NAMES[0]] = {};   // marks the roaster wrote itself (its buttons)
   float roastEnd = -1, afterBlockT = -1, lastDataT = -1;
   static int64_t markAt[MAX_MARKS];
   for (int i = 0; i < nm; i++) markAt[i] = -1;
@@ -1645,6 +1646,10 @@ int rewriteFinishedLog(const String& name, uint32_t& newSize) {
           hasDev = false; hasEndDate = false;
         }
         if (!strncmp(pre, "!development_percent:", 21)) hasDev = true;
+        for (size_t k = 0; k < sizeof MARK_NAMES / sizeof MARK_NAMES[0]; k++) {
+          size_t l = strlen(MARK_NAMES[k]);
+          if (!strncmp(pre + 1, MARK_NAMES[k], l) && pre[1 + l] == ':') roasterHas[k] = true;
+        }
         if (!strncmp(pre, "!roast_date:", 12)) hasEndDate = true;
         if (inBlock) blockEnd = lineEnd;
       } else if (isdigit((unsigned char)pre[0]) || pre[0] == '-') {
@@ -1671,6 +1676,10 @@ int rewriteFinishedLog(const String& name, uint32_t& newSize) {
   }
   float firstCrack = -1;
   for (int m = 0; m < nm && ni < MAX_MARKS + 6; m++) {
+    if (roasterHas[marks[m].kind]) {                           // the roaster recorded this one itself: keep its own
+      klog("%s: Studio's %s skipped - the roaster recorded it itself", name.c_str(), MARK_NAMES[marks[m].kind]);
+      continue;
+    }
     float t = marks[m].clickT - MARK_BACKDATE_S;
     if (t < 0) t = 0;
     if (marks[m].kind == 1 && firstCrack < 0) firstCrack = t;
@@ -2194,6 +2203,31 @@ void formatFlashIfBlank() {
   klog("internal storage: first use - formatted FAT16: %s", fr == FR_OK ? "ok" : "FAILED");
 }
 
+// A power cut during a log rewrite can leave logNNNN.klog.old~ (the original) without logNNNN.klog, and stray
+// .tmp~ files. Before the stick starts: put the original back if the log is missing, then remove leftovers.
+void recoverInterruptedWrites() {
+  std::vector<String> names;
+  for (const char* d : { LOG_DIR, PROFILE_DIR })
+    fatForEach(d, [&](const FILINFO& f) {
+      String n = f.fname;
+      if (!(f.fattrib & AM_DIR) && (n.endsWith(".old~") || n.endsWith(".tmp~"))) names.push_back(String(d) + "/" + n);
+    });
+  FsUse u;
+  if (!u.ok) return;
+  for (auto& rel : names) {
+    if (!rel.endsWith(".old~")) continue;
+    String orig = rel.substring(0, rel.length() - 5);
+    FILINFO fno;
+    if (f_stat(fp(orig).c_str(), &fno) != FR_OK) {
+      bool ok = f_rename(fp(rel).c_str(), fp(orig).c_str()) == FR_OK;
+      klog("power cut during a rewrite: %s restored from its original%s", orig.c_str(), ok ? "" : " - FAILED");
+    } else {
+      f_unlink(fp(rel).c_str());
+    }
+  }
+  for (auto& rel : names) if (rel.endsWith(".tmp~")) { f_unlink(fp(rel).c_str()); klog("removed leftover %s", rel.c_str()); }
+}
+
 // ------------------------------------------------------------------ setup / loop
 void setup() {
   setCpuFrequencyMhz(160);                                    // 240 is not needed; runs cooler
@@ -2227,7 +2261,7 @@ void setup() {
   gNoFs = !gFsOk;
   if (gNoFs) klog(gStore == STORE_SD ? "no FAT file system on the card - format it FAT32 (the dongle still shows up as a USB disk, so a computer can format it)"
                                      : "internal storage does not mount - NOT reformatting it (it may hold logs); format the USB disk from a computer");
-  else loadConfig();
+  else { recoverInterruptedWrites(); loadConfig(); }
   ovLoad();
   gDates.begin("kl-roast-start", false);                       // new name in 1.1.0: drops 1.0.0's notes (some stale)
 

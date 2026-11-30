@@ -11,7 +11,7 @@ Writing (profiles / log deletion): stop kl-msc -> loop mount -> change -> umount
 Anything outside the profile/log folders goes to an overlay directory OUTSIDE the image (never firmware onto the stick).
 Writes to the image are OFF by default (KL_WRITE=0).
 """
-import base64, binascii, datetime, os, select, shutil, socket, struct, subprocess, sys, threading, time
+import base64, binascii, datetime, os, re, select, shutil, socket, struct, subprocess, sys, threading, time
 
 IMG = os.environ.get("KL_IMG", "/var/lib/kaffelogic/nano7.img")
 STATE = os.environ.get("KL_STATE", "/var/lib/kl-sassi")
@@ -19,7 +19,7 @@ LOG = os.environ.get("KL_LOG", "/var/log/kl-sassi.log")
 MSC_LOG = os.environ.get("KL_MSC_LOG", "/var/log/kl-msc.log")
 MSC_UNIT = os.environ.get("KL_MSC_UNIT", "kl-msc")          # "" = do not stop anything (tests)
 PORT = int(os.environ.get("KL_PORT", "9056"))
-SERIAL = os.environ.get("KL_SERIAL", "KLZERO0001")
+SERIAL = os.environ.get("KL_SERIAL", "")                    # empty = the roaster's own serial, from the model: line of its logs
 IMG_WRITE = os.environ.get("KL_WRITE", "0") == "1"           # 0 = never write/delete inside the stick image (answers DENIED)
 KEEPALIVE = os.environ.get("KL_KEEPALIVE", "bridge")        # bridge = BRIDGE_NOTIFY_STATUS, cr = bare \r
 MNT = STATE + "/mnt"
@@ -46,6 +46,8 @@ OK, NOT_VALID, NOT_FOUND, SYS_ERR, DENIED, CANNOT_SAVE, CANNOT_DELETE, SEQ_ERR, 
 INFO_BUSY, INFO_NOT_BUSY = 6, 7
 INFO_FOLDER_UPDATED, INFO_SYSTEM, INFO_FILESYS, INFO_OPSTATUS, INFO_BRIDGE_STATUS = 1, 3, 4, 9, 100
 ACT_CONN_CONTROL, ACT_FS_CLEANUP = 4, 110
+ACT_MARK_EVENT, ACT_END_ROAST = 102, 103          # mark from Studio (data 0-4) / "end roast now"
+INVALID_STAGE = 104                               # "not roasting" -> Studio says "You must be roasting to ..."
 
 _lf = None
 _llock = threading.Lock()
@@ -215,9 +217,169 @@ def roaster_busy(window=BUSY_WINDOW_S):
     return False
 
 
+# ------------------------------------------------------------------ Studio marks + finished log
+# The older roaster takes no commands, so marks from Studio (ACTION 102) are kept here and written into the log once
+# the roast is over, as a roaster with WiFi would. A roaster places a mark ~8.5 s BEFORE the click, after the data line
+# that was current when it was clicked (measured by the T-Dongle-S3 port; the roaster's own !first_crack in our logs
+# is likewise 8.5-9.5 s before the line it is written after).
+MARK_NAMES = ("colour_change", "first_crack", "first_crack_end", "second_crack", "second_crack_end")
+MARK_BACKDATE_S = 8.5
+MARKS_FILE = STATE + "/marks.json"
+FINAL_FILE = STATE + "/final.json"          # {log: {"t", "result", "added"}}: logs already finished
+JOURNAL = STATE + "/rewrite-journal.json"   # exists ONLY while a log is being rewritten; kl-recover checks it at boot
+ORIG_DIR = STATE + "/orig"                  # copy of each log BEFORE it is rewritten (kl-recover restores from it)
+FINAL_QUIET_S = 10                          # the roaster wrote nothing for this long -> the log is closed (it writes every ~0.5 s)
+LIVE = {"name": None, "t": -1.0, "at": 0.0}  # newest data line of the live log and when we saw it
+_mlock = threading.Lock()
+_final_lock = threading.Lock()
+
+
+def jload(path, default):
+    import json
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def jsave(path, obj):
+    import json
+    with open(path + ".tmp", "w") as fh:
+        json.dump(obj, fh, indent=1, sort_keys=True, ensure_ascii=False)
+        fh.flush(); os.fsync(fh.fileno())
+    os.replace(path + ".tmp", path)
+    d = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
+def add_mark(name, kind, click_t):
+    with _mlock:
+        m = jload(MARKS_FILE, {})
+        m.setdefault(name, []).append({"kind": kind, "click": round(click_t, 3)})
+        for k in sorted(m, key=lambda n: int(re.sub(r"\D", "", n) or 0))[:-20]:    # keep the last 20 logs
+            m.pop(k)
+        jsave(MARKS_FILE, m)
+
+
+def serial_from_log(head):
+    """'model:KN1007B/E/B12345' -> 'B12345' (the roaster's serial number), else None."""
+    m = re.search(rb"^model:(\S+)\s*$", head, re.M)
+    sn = m.group(1).rsplit(b"/", 1)[-1].decode("ascii", "replace") if m else ""
+    return sn if 4 <= len(sn) <= 20 and sn.isalnum() else None
+
+
+def roaster_serial():
+    """The roaster's serial from the newest log (cached in STATE/serial for when the image cannot be read)."""
+    cache = STATE + "/serial"
+    try:
+        f = Fat(IMG)
+        try:
+            names = [e["name"] for e in f.listdir(LOG_DIR) or [] if re.fullmatch(r"log\d+\.klog", e["name"], re.I)]
+            got = f.read(LOG_DIR + "/" + max(names, key=lambda n: int(re.sub(r"\D", "", n)))) if names else None
+        finally:
+            f.close()
+        sn = serial_from_log(got[0][:4000]) if got else None
+        if sn:
+            if jload(cache, None) != sn:
+                jsave(cache, sn)
+            return sn
+    except (OSError, ValueError) as e:
+        log("roaster_serial:", e)
+    return jload(cache, None) or "KLZERO0001"
+
+
+def utc_str(t):
+    return time.strftime("%d/%m/%Y %H:%M:%S UTC", time.gmtime(t))
+
+
+def plan_final(data, start=None, marks=()):
+    """What a roaster with a clock (and Studio marks) would have added to a finished log. Computation only.
+    data: the log's bytes; start: epoch of the roast start or None; marks: [{"kind", "click"}].
+    -> (new bytes, or None if nothing changes, [added lines]).
+    Never touches what the roaster wrote itself: a mark of a kind already in the log is skipped."""
+    if not data.startswith(b"log_file_name:"):
+        return None, []
+    lines = data.split(b"\n")
+    tail = lines.pop()                       # after the last \n (normally empty)
+    header_at = data_from = None
+    have = set()
+    roast_end = roast_end_i = block_end_i = after_block_t = None
+    data_t = []                              # (line index, time)
+    in_block = False
+    for i, ln in enumerate(lines):
+        if data_from is None:
+            if ln.startswith(b"roast_date:"):
+                have.add("roast_date")
+            elif header_at is None and (ln.startswith(b"time_jump:") or ln.startswith(b"offsets")):
+                header_at = i
+            elif ln.startswith(b"time\t"):
+                data_from = i
+            continue
+        if ln.startswith(b"!"):
+            k, _, v = ln[1:].partition(b":")
+            k = k.decode("ascii", "replace").strip()
+            have.add(k)
+            if k == "roast_end":
+                try:
+                    roast_end = float(v)
+                except ValueError:
+                    pass
+                roast_end_i, in_block, after_block_t = i, True, None
+            if in_block:
+                block_end_i = i
+        elif ln[:1].isdigit() or ln[:1] == b"-":
+            try:
+                t = float(ln.split(b"\t", 1)[0])
+            except ValueError:
+                continue
+            data_t.append((i, t))
+            if in_block:
+                in_block = False
+                after_block_t = t
+        else:
+            in_block = False
+    if data_from is None:
+        return None, []
+    ins = []                                 # (position = BEFORE line k, text); same position = order added
+    if start and "roast_date" not in have and header_at is not None:
+        ins.append((header_at, f"roast_date:{utc_str(start)}"))
+    fc = None
+    seen = set()
+    for mk in marks:
+        kind = MARK_NAMES[mk["kind"]]
+        if kind in have or kind in seen:     # the roaster wrote it (button) or a double click -> keep the first
+            continue
+        seen.add(kind)
+        t = max(0.0, mk["click"] - MARK_BACKDATE_S)
+        at = next((i for i, tt in data_t if tt >= mk["click"]), data_t[-1][0] if data_t else len(lines) - 1)
+        ins.append((at + 1, f"!{kind}:{t:.5f}"))
+        if kind == "first_crack":
+            fc = t
+    if fc is not None and roast_end and roast_end > fc and "development_percent" not in have and roast_end_i is not None:
+        ins.append((roast_end_i + 1, f"!development_percent:{(roast_end - fc) / roast_end * 100:.5f}"))
+    if start and block_end_i is not None and "roast_date" not in have:
+        t_end = after_block_t if after_block_t is not None else (data_t[-1][1] + 1 if data_t else 0)
+        ins.append((block_end_i + 1, f"!roast_date:{utc_str(start + t_end + 0.5)}"))
+    if not ins:
+        return None, []
+    ins.sort(key=lambda x: x[0])             # stable sort
+    out, j = [], 0
+    for k in range(len(lines) + 1):
+        while j < len(ins) and ins[j][0] == k:
+            out.append(ins[j][1].encode()); j += 1
+        if k < len(lines):
+            out.append(lines[k])
+    return b"\n".join(out) + b"\n" + tail, [x[1] for x in ins]
+
+
 class Store:
     def __init__(self):
         self.mounted = False
+        self.rewriting = False          # replace_log in progress: the session does not wait on the lock
         self.last_write = 0.0
         self.lock = threading.RLock()
 
@@ -295,13 +457,13 @@ class Store:
             cur = os.path.join(cur, hit[0] if hit else part)
         return cur
 
-    def _begin(self):
+    def _begin(self, quiet=BUSY_WINDOW_S):
         if self.mounted:
             return OK
         if not IMG_WRITE:
             log("write to the image requested but KL_WRITE=0 -> denied")
             return DENIED
-        if roaster_busy():
+        if roaster_busy(quiet):
             return BUSY
         os.makedirs(MNT, exist_ok=True)
         if MSC_UNIT:
@@ -317,7 +479,7 @@ class Store:
         log("image: mounted for writing (the roaster temporarily lost the stick)")
         return OK
 
-    def finish(self, force=False):
+    def finish(self, force=False, start_msc=True):
         """umount + hand the stick back to the roaster once writes have settled."""
         with self.lock:
             if not self.mounted or (not force and time.monotonic() - self.last_write < WRITE_IDLE_S):
@@ -330,9 +492,86 @@ class Store:
             else:
                 log("umount failed - NOT starting kl-msc while the image is mounted"); return
             self.mounted = False
-            if MSC_UNIT:
+            if MSC_UNIT and start_msc:
                 subprocess.run(["systemctl", "start", MSC_UNIT], check=False)
-            log("image: unmounted, the stick is back with the roaster")
+                log("image: unmounted, the stick is back with the roaster")
+
+    def replace_log(self, path, new, old):
+        """Rewrite a finished log with the additions, safely against a power cut part-way:
+        1) copy of the original on the Pi's own SD card (ORIG_DIR) + journal, both fsync'ed;
+        2) inside the image: tmp~ -> fsync, log -> .old~, tmp~ -> log, keep the roaster's file date, remove .old~;
+        3) umount, check with our own reader that the new file reads back, remove the journal, stick back.
+        If the power goes, kl-recover (before kl-msc) sees the journal: fsck.fat and restore."""
+        import hashlib
+        with self.lock:
+            if self.mounted:
+                return BUSY                          # another write in progress
+            if roaster_busy(FINAL_QUIET_S):
+                return BUSY
+            self.rewriting = True
+            try:
+                return self._replace_log(path, new, old, hashlib)
+            finally:
+                self.rewriting = False
+
+    def _replace_log(self, path, new, old, hashlib):
+        name = os.path.basename(path)
+        os.makedirs(ORIG_DIR, exist_ok=True)
+        with open(os.path.join(ORIG_DIR, name), "wb") as fh:
+            fh.write(old); fh.flush(); os.fsync(fh.fileno())
+        jsave(JOURNAL, {"path": path, "orig": os.path.join(ORIG_DIR, name), "orig_sha": hashlib.sha256(old).hexdigest(),
+                        "new_sha": hashlib.sha256(new).hexdigest(), "t": time.time()})
+        r = self._begin(quiet=FINAL_QUIET_S)
+        if r != OK:
+            os.remove(JOURNAL); return r
+        ok = changed = False
+        p = self._mp(path)
+        try:
+            with open(p, "rb") as fh:
+                changed = fh.read() != old
+            if changed:
+                raise OSError("the log changed meanwhile - leaving it alone")
+            st = os.stat(p)
+            with open(p + ".tmp~", "wb") as fh:
+                fh.write(new); fh.flush(); os.fsync(fh.fileno())
+            os.rename(p, p + ".old~")
+            os.rename(p + ".tmp~", p)
+            os.utime(p, (st.st_atime, st.st_mtime))
+            os.remove(p + ".old~")
+            ok = True
+        except OSError as e:
+            log("replace_log failed:", path, e)
+            try:
+                if not changed and os.path.exists(p + ".old~") and not os.path.exists(p):
+                    os.rename(p + ".old~", p)
+                if os.path.exists(p + ".tmp~"):
+                    os.remove(p + ".tmp~")
+            except OSError as e2:
+                log("replace_log: restoring failed too (kl-recover will do it):", e2)
+        finally:
+            self.last_write = 0
+            self.finish(force=True, start_msc=False)
+        if self.mounted:                             # umount failed: the journal stays, kl-msc is NOT started
+            return SYS_ERR
+        got = None
+        try:
+            f = Fat(IMG)
+            try:
+                got = f.read(path)
+            finally:
+                f.close()
+        except OSError as e:
+            log("replace_log: read-back:", e)
+        good = got is not None and got[0] == (new if ok else old)
+        if changed or good:
+            os.remove(JOURNAL)
+        else:
+            log("replace_log: read-back does NOT match - journal kept, restoring with kl-recover")
+            subprocess.run(["/usr/local/bin/kl-recover"], check=False)
+        if MSC_UNIT:
+            subprocess.run(["systemctl", "start", MSC_UNIT], check=False)
+        log(f"image: unmounted, the stick is back with the roaster ({'ok' if good else 'after restore'})")
+        return OK if ok and good else CANNOT_SAVE
 
     def write(self, path, data, mtime):
         with self.lock:
@@ -411,6 +650,7 @@ class Session:
         self.live = None            # live log: {"path", "sent"}
         self.live_seen = None       # (path, size) of the newest log at the previous check
         self.live_at = 0.0
+        self.echo = []              # marks to send right after the next data line (as the roaster does)
 
     # --- wire
     def send(self, typ, *fields):
@@ -505,6 +745,8 @@ class Session:
             return f"sassi_file_lock:{1 if roaster_busy() else 0}"
         if code == INFO_SYSTEM:
             fw = self.firmware()                           # from the latest klog; if not found, NO 'firmware' key
+            # No "features": in Studio that is a mask of activated extras (dialogs.activateFeaturesDialog ->
+            # activeFeatures), not a permission for marks. Mark buttons are in the "Phases" panel and only need a connection.
             return f"model:Nano 7;serial:{SERIAL}" + (f";firmware:{fw}" if fw else "")
         if code == INFO_FILESYS:
             used, size = self.store.usage()
@@ -577,6 +819,11 @@ class Session:
                 self.send(ACTION_ACK, 0, OK, "")
             elif code == ACT_CONN_CONTROL:
                 self.send(ACTION_ACK, g(2), OK, "")
+            elif code == ACT_MARK_EVENT:
+                self.mark_event(g(2))
+            elif code == ACT_END_ROAST:
+                log("Studio asked to end the roast - not possible: the older roaster takes no commands through the stick")
+                self.send(ACTION_ACK, g(2), DENIED if self.live else INVALID_STAGE, SERIAL)
             else:
                 log(f"ACTION {code} data={g(2)!r} -> denied (not implemented)")
                 self.send(ACTION_ACK, g(2), DENIED, "")
@@ -590,16 +837,36 @@ class Session:
         else:
             log("unknown packet type", typ)
 
+    def mark_event(self, data):
+        """Mark from Studio's Phases panel (0 colour change, 1/2 first crack start/end, 3/4 second crack start/end).
+        The roaster learns nothing; we keep it (marks.json), echo it in the live log so Studio draws it (Studio does
+        not draw it on the ack alone), and it goes into the log when the roast is over (finalize_log)."""
+        ok_kind = data.isdigit() and int(data) < len(MARK_NAMES)
+        if not ok_kind or not self.live or LIVE["name"] != os.path.basename(self.live["path"]) or LIVE["t"] < 0:
+            log(f"mark {data!r}: refused ({'no live roast' if ok_kind else 'unknown'})")
+            self.send(ACTION_ACK, data, INVALID_STAGE if ok_kind else NOT_VALID, SERIAL); return
+        click = LIVE["t"] + 0.5 + (time.monotonic() - LIVE["at"])     # log time now (the line was ~0.5 s old)
+        add_mark(LIVE["name"], int(data), click)
+        self.send(ACTION_ACK, data, OK, SERIAL)
+        line = f"!{MARK_NAMES[int(data)]}:{max(0.0, click - MARK_BACKDATE_S):.5f}"
+        log(f"mark {line} (clicked at {click:.1f} s)")
+        self.echo.append(line)
+
     def live_tick(self):
         """Live log: the roaster writes the klog incrementally (measured: 1 line/s, a WRITE10 every ~0.5 s).
         We send BUSY, then NOTIFY_FILE: first the whole file (it starts with log_file_name:), then only new lines.
-        When writes stop for 20 s: NOT_BUSY with the path -> Studio downloads the final file."""
+        When writes stop: final_watch finishes the log (date, marks), then NOT_BUSY with the path -> Studio downloads it."""
         now = time.monotonic()
-        if not self.synced or now - self.live_at < 1.0 or self.store.mounted:
+        if not self.synced or now - self.live_at < 1.0 or self.store.mounted or self.store.rewriting:
             return
         self.live_at = now
-        if not roaster_busy(20):
+        if not roaster_busy(FINAL_QUIET_S):
             if self.live:
+                # final_watch first finishes the log (date, marks), then NOT_BUSY -> Studio downloads the final file
+                name = os.path.basename(self.live["path"])
+                q = self.live.setdefault("quiet_at", now)
+                if FINAL_ON and IMG_WRITE and name not in jload(FINAL_FILE, {}) and now - q < 60:
+                    return
                 log(f"live: end {self.live['path']} ({self.live['sent']} bytes sent)")
                 self.send(NOTIFY_STATUS, self.live["path"], INFO_NOT_BUSY)
                 self.live = None
@@ -627,11 +894,30 @@ class Session:
             log(f"live: start {path}")
             self.send(NOTIFY_STATUS, "", INFO_BUSY)
             self.live = {"path": path, "sent": 0}
+            LIVE.update(name=name, t=-1.0, at=0.0)
         if end <= self.live["sent"] or b"\0" in data[self.live["sent"]:end]:
             return
+        self.live.pop("quiet_at", None)
         chunk = data[self.live["sent"]:end]
-        if self.send_multi(NOTIFY_FILE, chunk, lambda oc, seq, b: (path, oc, "", seq, b), path):
+        m = re.search(rb"(?:^|\n)(\d+\.\d+)\t[^\n]*\n$", chunk)
+        if m:
+            LIVE.update(t=float(m.group(1)), at=now)
+        mk = lambda oc, seq, b: (path, oc, "", seq, b)
+        if self.live["sent"] == 0:
+            # initial dump: the whole file in one transfer
+            if not self.send_multi(NOTIFY_FILE, chunk, mk, path):
+                return
             self.live["sent"] = end
+        else:
+            # new lines: ONE per packet, without the newline, as the roaster streams them. Studio (appendNewLogData)
+            # looks for "!..." events by splitting each packet at \r: in a multi-line packet !first_crack never reached the live view
+            for ln in chunk.split(b"\n")[:-1]:
+                if ln.strip() and not self.send_multi(NOTIFY_FILE, ln, mk, path):
+                    return
+                self.live["sent"] += len(ln) + 1
+        for line in self.echo:                 # the mark after the data line, as a line of its own
+            self.send_multi(NOTIFY_FILE, line.encode(), mk, path)
+        self.echo = []
 
     def dir_signature(self):
         sig = []
@@ -649,7 +935,7 @@ class Session:
                 self.send(B_NOTIFY, "rssi:-50", INFO_BRIDGE_STATUS)
             else:
                 self.s.sendall(b"\r"); self.last_tx = now
-        if self.synced and now - self.sig_at > 15 and not self.store.mounted and not roaster_busy():
+        if self.synced and now - self.sig_at > 15 and not self.store.mounted and not self.store.rewriting and not roaster_busy():
             self.sig_at = now
             try:
                 sig = self.dir_signature()
@@ -728,6 +1014,70 @@ def roast_dates_watch():
             log("roast_dates_watch:", type(e).__name__, e)
 
 
+FINAL_ON = os.environ.get("KL_FINAL", "1") == "1"   # 1 = roast date + Studio marks into the log after the roast (needs KL_WRITE=1)
+
+
+def finalize_log(store, name):
+    """Finish a completed log (plan_final + replace_log), ONCE per log (FINAL_FILE).
+    -> "ok" | "nothing" | "busy" (try later) | "not-finished" | "failed:<outcome>" | "off"."""
+    with _final_lock:
+        fin = jload(FINAL_FILE, {})
+        if name in fin:
+            return fin[name]["result"]
+        if not (FINAL_ON and IMG_WRITE):
+            return "off"
+        path = LOG_DIR + "/" + name
+        got = store.read(path)
+        if got is None or b"\n!roast_end_reason:" not in got[0]:
+            return "not-finished"
+        start = jload(DATES, {}).get(name, {}).get("start")
+        marks = jload(MARKS_FILE, {}).get(name, [])
+        new, added = plan_final(got[0], start, marks)
+        if new is None:
+            result = "nothing"
+        else:
+            r = store.replace_log(path, new, got[0])
+            if r == BUSY:
+                return "busy"
+            result = "ok" if r == OK else f"failed:{r}"
+        fin[name] = {"t": round(time.time()), "result": result, "added": added}
+        for k in sorted(fin, key=lambda n: int(re.sub(r"\D", "", n) or 0))[:-100]:
+            fin.pop(k)
+        jsave(FINAL_FILE, fin)
+        log(f"finished log {name}: {result} {added}")
+        return result
+
+
+def final_watch(store):
+    """Watches the newest log grow (= a roast during this run of the Pi) and, once the roaster has been quiet for
+    FINAL_QUIET_S, finishes it. ONLY logs seen being written: never old logs at start-up (the roaster may be starting
+    a roast at that moment and we do not take the stick away from it)."""
+    seen, grew = None, set()
+    while True:
+        time.sleep(2)
+        try:
+            if not (FINAL_ON and IMG_WRITE) or store.mounted or store.rewriting:
+                continue
+            f = Fat(IMG)
+            try:
+                logs = [(e["name"], e["size"]) for e in f.listdir(LOG_DIR) or [] if re.fullmatch(r"log\d+\.klog", e["name"], re.I)]
+            finally:
+                f.close()
+            if not logs:
+                continue
+            name, size = max(logs, key=lambda x: int(re.sub(r"\D", "", x[0])))
+            if seen and seen[0] == name and size > seen[1] or seen and seen[0] != name and seen[0] in [n for n, _ in logs]:
+                grew.add(name)
+            seen = (name, size)
+            for n in list(grew):
+                if n != name or not roaster_busy(FINAL_QUIET_S):
+                    r = finalize_log(store, n) if n == name else "old"
+                    if r != "busy":
+                        grew.discard(n)
+        except Exception as e:
+            log("final_watch:", type(e).__name__, e)
+
+
 # ------------------------------------------------------------------ LLMNR: "KaffelogicWM" -> our IP
 def llmnr():
     try:
@@ -763,7 +1113,12 @@ def main():
     store = Store()
     if os.path.ismount(MNT):                       # leftover from an abrupt power cut
         store.mounted = True; store.finish(force=True)
+    global SERIAL
+    if not SERIAL:
+        SERIAL = roaster_serial()
+    log(f"serial reported to Studio: {SERIAL}")
     threading.Thread(target=roast_dates_watch, daemon=True).start()
+    threading.Thread(target=final_watch, args=(store,), daemon=True).start()
     if "--no-llmnr" not in sys.argv:
         threading.Thread(target=llmnr, daemon=True).start()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

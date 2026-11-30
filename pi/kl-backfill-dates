@@ -1,0 +1,45 @@
+#!/usr/bin/python3 -I
+"""kl-backfill-dates [--dry-run] - adds roast_date to OLDER logs whose start time is known (roast-dates.json).
+
+Manual only, with the roaster switched on and NOT roasting: each log is away from the roaster for ~3 s.
+Same path as kl-sassi's finished log (finalize_log -> replace_log: copy + journal + kl-recover), recorded in
+final.json, so each log is done ONCE. kl-sassi is stopped while it runs (no concurrent mounts).
+"""
+import importlib.util, os, subprocess, sys
+
+os.environ.setdefault("KL_WRITE", "1")
+os.environ.setdefault("KL_LOG", "/var/lib/kl-sassi/kl-sassi.log")
+spec = importlib.util.spec_from_file_location("kls", "/usr/local/bin/kl-sassi.py")
+k = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(k)
+k._lf = open(k.LOG, "a")
+dry = "--dry-run" in sys.argv
+
+dates = k.jload(k.DATES, {})
+fin = k.jload(k.FINAL_FILE, {})
+todo = []
+for name, ent in sorted(dates.items()):
+    if name in fin or not ent.get("start"):
+        continue
+    f = k.Fat(k.IMG)
+    try:
+        got = f.read(k.LOG_DIR + "/" + name)
+    finally:
+        f.close()
+    if got is None:
+        print(f"{name}: no longer on the stick"); continue
+    new, added = k.plan_final(got[0], ent["start"], k.jload(k.MARKS_FILE, {}).get(name, []))
+    print(f"{name}: {added or 'nothing'}")
+    if new is not None:
+        todo.append(name)
+if dry or not todo:
+    sys.exit(0)
+if k.roaster_busy(60):
+    sys.exit("the roaster wrote within the last minute (roasting?) - doing nothing")
+subprocess.run(["systemctl", "stop", "kl-sassi"], check=False)
+try:
+    store = k.Store()
+    for name in todo:
+        print(name, "->", k.finalize_log(store, name), flush=True)
+finally:
+    subprocess.run(["systemctl", "start", "kl-sassi"], check=False)

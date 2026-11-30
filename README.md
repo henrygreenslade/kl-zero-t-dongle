@@ -31,6 +31,9 @@ No changes are made to the roaster or to Studio.
 | Studio switching from live view to the final log at the end of a roast | works |
 | Sending a profile from Studio to the stick | works, **off by default** (`KL_WRITE=0`) |
 | Recording the real date/time of each roast (the roaster has no clock) | works |
+| Roast date written into each log, as roasters with a clock do (Studio's *Roast date* column) | works, needs `KL_WRITE=1` |
+| Marking colour change / cracks from Studio's *Phases* panel during a live roast | works in a simulated roast; **not yet tried in a real one** |
+| Serial number in Studio = the roaster's own (from its logs) | works |
 | Roaster preferences / commands from Studio | **not possible** on this board (see Limitations) |
 
 A finished roast as Studio shows it after the live view ends (roast and cooling, synced over WiFi):
@@ -45,8 +48,9 @@ with `kl-sassi`.
 ![Studio: Wifi Module tab](docs/img/studio-wifi-module.png)
 
 > **ESP32 alternative:** [`t-dongle-s3/`](t-dongle-s3/) is an Arduino port for the LILYGO T-Dongle-S3. It plugs
-> straight into the roaster, uses its own microSD card as the stick and adds a web file manager. New; Studio sync and
-> live logging have been tried on a roaster.
+> straight into the roaster, uses its own memory or a microSD card as the stick, and adds a web file manager. Studio
+> sync, live logging, roast dates and Studio marks have been used on a roaster. Browser flasher:
+> [henrygreenslade.github.io/kl-zero-t-dongle/flash](https://henrygreenslade.github.io/kl-zero-t-dongle/flash/).
 
 ## Why this exists
 
@@ -88,6 +92,22 @@ applies. Things we measured along the way that may help others, even without a P
 - `kl-sassi` reports the firmware version it finds in the newest roast log, so Studio does not offer updates.
 - The real start time of each roast is recorded in `/var/lib/kl-sassi/roast-dates.json` (the roaster stamps every
   log 2001-01-01).
+- **Finished log** (only with `KL_WRITE=1`; `KL_FINAL=0` turns it off): 10 s after the roaster stops writing,
+  `kl-sassi` rewrites the log once, adding `roast_date:` to the header, the closing `!roast_date:`, marks made in
+  Studio (`!first_crack:` etc., 8.5 s before the click, as the roaster does) and `!development_percent` if first crack
+  was marked in Studio. Nothing the roaster wrote itself is changed: if it already has a first crack (button on the
+  roaster), Studio's is skipped. Only then is Studio told the roast is over, so its copy is the finished one. The
+  stick is away from the roaster for about 2–3 s. Logs that were not seen being written (for example right after
+  power-on) are never touched: the roaster could be starting a roast at that moment.
+- **Power cut during that rewrite.** Switching the roaster off is always possible. Before touching the image,
+  `kl-sassi` saves the original log on the Pi's SD card and writes a journal; inside the image it writes a temporary
+  file and swaps it in by renames. At the next power-on `kl-recover` (run before `kl-msc`) sees the journal, runs
+  `fsck.fat -a` and makes the log either the original or the complete new one, never half. Tested by simulating a cut
+  at every step.
+- The serial number reported to Studio is the roaster's own, read from the `model:` line of its newest log
+  (`KL_SERIAL` overrides it). Changing it makes Studio treat it as a different roaster with its own sync folder.
+- `kl-backfill-dates [--dry-run]` adds the date to older logs whose start time is in `roast-dates.json`. Run it by
+  hand, with the roaster switched on and not roasting.
 
 Protocol notes are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
@@ -123,9 +143,10 @@ These are the steps we followed on Raspberry Pi OS (Debian 13 "trixie"). Adjust 
    Keep a second copy somewhere safe. (Our stick is a "superfloppy": FAT32 directly on the device, no partition
    table. A freshly formatted image has **not** been tested.)
 3. Copy the files from `pi/`:
-   - `kl-msc.py`, `kl-sassi.py`, `kl-fat-clean`, `kl-data-mount` → `/usr/local/bin/` (mode 755)
+   - `kl-msc.py`, `kl-sassi.py`, `kl-fat-clean`, `kl-recover`, `kl-backfill-dates`, `kl-data-mount` →
+     `/usr/local/bin/` (mode 755)
    - `*.service` → `/etc/systemd/system/`
-4. `sudo apt install dosfstools` (for `fsck.fat`), then
+4. `sudo apt install dosfstools` (for `fsck.fat`, used by `kl-fat-clean` and `kl-recover`), then
    `sudo systemctl daemon-reload && sudo systemctl enable --now kl-data kl-msc kl-sassi`
 5. Plug the Pi into the roaster. `/var/log/kl-msc.log` should show `UDC state=configured` within a few seconds
    and the roaster should list your profiles.
@@ -142,7 +163,8 @@ These are the steps we followed on Raspberry Pi OS (Debian 13 "trixie"). Adjust 
 | `KL_IMG` | `/var/lib/kaffelogic/nano7.img` | the stick image |
 | `KL_STATE` | `/var/lib/kl-sassi` | state, overlay files, trash, roast dates |
 | `KL_LOG` | `/var/lib/kl-sassi/kl-sassi.log` | server log |
-| `KL_SERIAL` | `KLZERO0001` | serial number shown in Studio |
+| `KL_SERIAL` | (the roaster's) | serial number shown in Studio; empty = read from the newest log |
+| `KL_FINAL` | `1` | `1` = finish each log after the roast (roast date, Studio marks); needs `KL_WRITE=1` |
 | `KL_KEEPALIVE` | `bridge` | `cr` sends a bare `\r` instead of a bridge status packet |
 | `KL_PORT` | `9056` | TCP port Studio connects to |
 
@@ -181,11 +203,25 @@ shared misunderstanding; real Studio is the real test.
 
 - One Studio connection at a time.
 - The roaster's settings ("Roaster preferences" tab) and commands to the roaster cannot work: on this board the
-  roaster only reads and writes files, it has no channel to answer questions.
+  roaster only reads and writes files, it has no channel to answer questions. *End roast now* in Studio is refused.
+  Logging every read of the stick for one session (power-on, browsing profiles, a roast) showed the roaster reading
+  only directories, the `.kpro` files and its own log: no settings or language file it could take instead.
 - If Studio reconnects in the middle of a roast, the whole log so far is sent again.
 - The stick becomes available about 30 s after power-on and Studio can connect after roughly 1.5 minutes
   (boot time of a Pi Zero W).
 - FAT stores modification times in 2-second steps, so after uploading a profile Studio may download it once more.
+
+## Ports and credits
+
+The finished log (`roast_date`, Studio marks, development %), the serial number from the logs and the mark timing
+come from Henry Greenslade's T-Dongle-S3 port below (versions 1.1.0–1.3.0); `kl-sassi` reimplements them in Python,
+with the power-cut protection added. Its use of `features:1` is not needed with Studio 7.6.4 (see
+[docs/PROTOCOL.md](docs/PROTOCOL.md)).
+
+
+- **[kl-zero-t-dongle](https://github.com/henrygreenslade/kl-zero-t-dongle/tree/main/t-dongle-s3)** by Henry Greenslade:
+  the same idea on a LILYGO T-Dongle-S3 (ESP32-S3). It plugs straight into the roaster, is ready within seconds,
+  and adds a web page for the files on the card. Read its power caveat before using it.
 
 ## Legal
 

@@ -59,7 +59,7 @@ extern "C" {          // same include order as the core's SD library (sd_diskio.
 #include "mbedtls/base64.h"
 #include "webui.h"
 
-#define KLDONGLE_VERSION "1.3.1"
+#define KLDONGLE_VERSION "1.3.2"
 
 // ------------------------------------------------------------------ T-Dongle-S3 pins
 #define PIN_SD_CLK 12
@@ -207,6 +207,13 @@ static volatile uint32_t gLiveLastMs = 0;
 static volatile uint32_t gRoastLastGrow = 0;
 static String gPendName;                     // roast whose start is known only against uptime (no clock yet)
 static uint32_t gPendStartMs = 0;
+// What the web page shows for a log, read in the background and remembered in RAM against the log's size (see
+// logScanTick). roastEnd/firstCrack -1 = not in the log.
+struct LogInfo { char name[16]; uint32_t size, roasted; char profile[40], level[12]; float roastEnd, firstCrack; };
+static LogInfo gLogInfo[200];
+static int gLogInfoN = 0;
+struct LogScan { bool active; uint32_t pos; char pre[64]; int pl; bool inData; LogInfo info; };
+static LogScan gLogScan;
 
 static char gLog[8192];
 static size_t gLogHead = 0;
@@ -1480,23 +1487,107 @@ void llmnrPoll() {
 }
 
 // ------------------------------------------------------------------ roast detection + start times
-// "roast_date:DD/MM/YYYY HH:MM:SS UTC" from the first 1 KB of a log (where roasters with a clock, Studio and the
-// dongle put it). 0 if there is none. Caller holds FsUse.
-uint32_t logRoastDate(const String& rel) {
-  if (f_open(&gWebFil, fp(rel).c_str(), FA_READ) != FR_OK) return 0;
-  char head[1025];
-  UINT br = 0;
-  f_read(&gWebFil, head, 1024, &br);
-  f_close(&gWebFil);
-  head[br] = 0;
-  const char* p = strstr(head, "\nroast_date:");
+// "DD/MM/YYYY HH:MM:SS UTC" -> epoch, 0 if it isn't one
+uint32_t parseRoastDate(const char* s) {
   unsigned d, mo, y, h, mi, se;
-  if (!p || sscanf(p + 12, "%u/%u/%u %u:%u:%u", &d, &mo, &y, &h, &mi, &se) != 6) return 0;
+  if (sscanf(s, "%u/%u/%u %u:%u:%u", &d, &mo, &y, &h, &mi, &se) != 6) return 0;
   if (y < 2000 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) return 0;
   return mkEpoch(y, mo, d, h, mi, se);
 }
 
 long logNumber(const String& name);
+
+// ------------------------------------------------------------------ log details for the web page
+// Profile, level and roast_date sit in the header, but roast time and first crack sit at the end of the roast data,
+// ~25 KB before the end of the file (the cooling data follows), so each log needs a read of the whole file.
+// That runs here in the background, newest log first, 16 KB per call, and only while the roaster leaves the stick
+// alone. Logs don't change once the roast is over, so each one is read once and kept in RAM against its size (a
+// rewrite or a reused log number changes the size). After a reboot it fills in again within a minute or so.
+const LogInfo* logInfoFind(const String& name, uint32_t size) {
+  for (int i = 0; i < gLogInfoN; i++)
+    if (gLogInfo[i].size == size && name == gLogInfo[i].name) return &gLogInfo[i];
+  return nullptr;
+}
+
+static void logInfoStore(const LogInfo& info) {
+  LogInfo* t = nullptr;
+  for (int i = 0; i < gLogInfoN && !t; i++) if (!strcmp(info.name, gLogInfo[i].name)) t = &gLogInfo[i];   // stale
+  if (!t && gLogInfoN < (int)(sizeof gLogInfo / sizeof gLogInfo[0])) t = &gLogInfo[gLogInfoN++];
+  if (!t) {                                                    // full: replace the oldest log
+    t = &gLogInfo[0];
+    for (int i = 1; i < gLogInfoN; i++) if (logNumber(gLogInfo[i].name) < logNumber(t->name)) t = &gLogInfo[i];
+  }
+  *t = info;
+}
+
+static void logScanLine(LogScan& s) {
+  const char* p = s.pre;
+  LogInfo& i = s.info;
+  if (!s.inData) {
+    if (!strncmp(p, "profile_short_name:", 19)) { strncpy(i.profile, p + 19, sizeof i.profile - 1); i.profile[sizeof i.profile - 1] = 0; }
+    else if (!strncmp(p, "roasting_level:", 15)) { strncpy(i.level, p + 15, sizeof i.level - 1); i.level[sizeof i.level - 1] = 0; }
+    else if (!strncmp(p, "roast_date:", 11)) i.roasted = parseRoastDate(p + 11);
+    else if (!strncmp(p, "time\t", 5)) s.inData = true;
+  } else if (p[0] == '!') {
+    if (!strncmp(p, "!roast_end:", 11)) i.roastEnd = atof(p + 11);      // the last one counts, as in rewriteFinishedLog
+    else if (!strncmp(p, "!first_crack:", 13) && i.firstCrack < 0) i.firstCrack = atof(p + 13);
+  }
+}
+
+void logScanTick() {
+  static uint32_t nextDirMs = 0;
+  if (gWriteWin || gRoasting || hostBusy(BUSY_WINDOW_MS)) return;
+  LogScan& s = gLogScan;
+  if (!s.active && (int32_t)(millis() - nextDirMs) < 0) return;
+  FsUse u;
+  if (!u.ok) return;
+  if (!s.active) {                                             // pick the newest log not read yet
+    String best;
+    uint32_t bestSize = 0;
+    long bestNum = -2;
+    fatForEach(LOG_DIR, [&](const FILINFO& f) {
+      String n = f.fname;
+      if ((f.fattrib & AM_DIR) || n.length() > 15 || !lower(n).endsWith(".klog") || n.startsWith(".")) return;
+      if (logInfoFind(n, f.fsize)) return;
+      long num = logNumber(n);
+      if (num > bestNum) { best = n; bestSize = f.fsize; bestNum = num; }
+    });
+    if (bestNum == -2) { nextDirMs = millis() + 10000; return; }   // all read: look again in a while
+    memset(&s, 0, sizeof s);
+    s.active = true;
+    strncpy(s.info.name, best.c_str(), sizeof s.info.name - 1);
+    s.info.size = bestSize;
+    s.info.roastEnd = s.info.firstCrack = -1;
+  }
+  // Gone or changed since it was picked: drop it and pick again. A read error: keep what was read (so it isn't
+  // retried forever). Otherwise read the next 16 KB.
+  bool drop = f_open(&gWebFil, fp(String(LOG_DIR) + "/" + s.info.name).c_str(), FA_READ) != FR_OK;
+  bool store = false;
+  if (!drop) {
+    if (f_size(&gWebFil) != s.info.size) drop = true;
+    else if (f_lseek(&gWebFil, s.pos) != FR_OK) store = true;
+    for (int k = 0; k < 4 && !drop && !store; k++) {
+      UINT br = 0;
+      if (f_read(&gWebFil, gWebBuf, sizeof gWebBuf, &br) != FR_OK) { store = true; break; }
+      for (UINT b = 0; b < br; b++) {
+        char ch = (char)gWebBuf[b];
+        if (ch == '\r') continue;
+        if (ch != '\n') { if (s.pl < (int)sizeof s.pre - 1) s.pre[s.pl++] = ch; continue; }
+        s.pre[s.pl] = 0;
+        logScanLine(s);
+        s.pl = 0;
+      }
+      s.pos += br;
+      if (br == 0 || s.pos >= s.info.size) {
+        if (s.pl) { s.pre[s.pl] = 0; logScanLine(s); }        // last line without a newline
+        store = true;
+      }
+    }
+    f_close(&gWebFil);
+  }
+  if (store) logInfoStore(s.info);
+  if (drop || store) { s.active = false; nextDirMs = millis(); }
+}
 
 // The dongle's own note of a roast's start, until it is in the log. Keeps at most ~100 (NVS is small).
 void storeRoastStart(const String& name, uint32_t start) {
@@ -1981,16 +2072,23 @@ void handleList() {
     if (n.startsWith(".") || n == "System Volume Information" || n == "$RECYCLE.BIN" || n.endsWith(".tmp~")) return;
     if (!first) out += ",";
     first = false;
-    uint32_t roasted = 0;
-    if (isLogs && lower(n).endsWith(".klog") && !(f.fattrib & AM_DIR)) {
-      roasted = logRoastDate(String(LOG_DIR) + "/" + n);       // roast_date in the log itself
-      if (!roasted && n.length() <= 15) roasted = gDates.getUInt(n.c_str(), 0);   // not yet written into the log
-    }
     String child = n;
     if (rel.length()) child = rel + "/" + n;
     out += "{\"name\":\"" + jsonEsc(n) + "\",\"path\":\"/" + jsonEsc(child) +
            "\",\"size\":" + String((uint32_t)f.fsize) + ",\"dir\":" + ((f.fattrib & AM_DIR) ? "true" : "false") +
-           ",\"mtime\":" + String(fatToEpoch(f.fdate, f.ftime)) + ",\"roasted\":" + String(roasted) + "}";
+           ",\"mtime\":" + String(fatToEpoch(f.fdate, f.ftime));
+    if (isLogs && lower(n).endsWith(".klog") && !(f.fattrib & AM_DIR)) {
+      // Details as read by logScanTick; roast_date in the log itself, else the dongle's note of the start
+      const LogInfo* i = logInfoFind(n, f.fsize);
+      uint32_t roasted = i ? i->roasted : 0;
+      if (!roasted && n.length() <= 15) roasted = gDates.getUInt(n.c_str(), 0);
+      out += ",\"log\":true,\"roasted\":" + String(roasted);
+      if (gRoasting && n == gRoastName) out += ",\"live\":true";
+      else if (!i) out += ",\"pending\":true";                 // not read yet: the page asks again shortly
+      else out += ",\"profile\":\"" + jsonEsc(i->profile) + "\",\"level\":\"" + jsonEsc(i->level) +
+                  "\",\"roastEnd\":" + String(i->roastEnd, 1) + ",\"firstCrack\":" + String(i->firstCrack, 1);
+    }
+    out += "}";
   });
   out += "]";
   if (!ok) { web.send(404, "application/json", "[]"); return; }
@@ -2313,7 +2411,7 @@ void loop() {
     web.handleClient();
     llmnrPoll();
   }
-  if (millis() - tMaint > 50) { tMaint = millis(); finishWrite(false); }
+  if (millis() - tMaint > 50) { tMaint = millis(); finishWrite(false); logScanTick(); }
   if (millis() - tDates > 1000) { tDates = millis(); roastTick(); }
   if (wifi && (!gIpProfileDone || !(WiFi.localIP() == gLastIp)) && millis() - tIp > 10000) {
     tIp = millis();

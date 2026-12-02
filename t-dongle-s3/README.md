@@ -114,7 +114,9 @@ makes the LED blink red, and the dongle still appears as a USB disk, so a comput
 2. **Studio**: enable *Options → Enable Wifi module discovery*. Studio looks for `KaffelogicWM` and should find the
    dongle on its own. It then syncs logs and profiles and shows roasts live.
 3. **Web page**: `http://<ip>/` (or `http://kaffelogicwm.local/` on a Mac): status, files, and `/log` for the
-   dongle's own log.
+   dongle's own log. Three tabs: *Roast logs* (newest first, with profile, level, roast time, first crack and how
+   long ago it was roasted), *Profiles*, and *All files* for the rest of the card. The dongle reads the logs in the
+   background while the roaster leaves the stick alone, so after a reboot the details fill in within a minute or so.
 
 ![The dongle's web page: status of roaster, stick, Studio and card, and the files on the card](img/web-ui.png)
 

@@ -33,6 +33,11 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   .dot.roast { animation: breathe 4s ease-in-out infinite; }
   @keyframes breathe { 0%, 100% { background: #e01b1b; } 50% { background: #f08a1c; } }
 
+  .tabs { display: flex; gap: 4px; padding: 10px 20px 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
+  .tab { font: inherit; font-weight: 600; background: none; border: 0; border-bottom: 2px solid transparent;
+         margin-bottom: -1px; padding: 8px 12px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+  .tab:hover { color: var(--ink); }
+  .tab.on { color: var(--ink); border-bottom-color: var(--accent); }
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 20px; }
   .crumbs { flex: 1 1 auto; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .crumbs a { color: var(--accent); text-decoration: none; }
@@ -60,6 +65,10 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   td.name .ico { display: inline-block; width: 1.4em; color: var(--muted); }
   td.name a { color: var(--ink); text-decoration: none; font-weight: 600; cursor: pointer; }
   td.name a:hover { color: var(--accent); }
+  td.name .title { font-weight: 600; }
+  td.name .sub { padding-left: 1.4em; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  td.name .sub .ago { display: none; }
+  td.name .sub .live { color: var(--accent); font-weight: 600; }
   td.num, th.num { text-align: right; white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
   td.when { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
   td.act { white-space: nowrap; text-align: right; }
@@ -81,6 +90,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     .stat:nth-child(2) { border-right: 0; }
     .stat:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
     .col-when { display: none; }
+    td.name .sub .ago { display: inline; }
   }
 </style>
 </head>
@@ -97,6 +107,12 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <div class="stat"><div class="k">Studio</div><div class="v" id="sStudio">&ndash;</div><div class="s" id="sStudio2">&nbsp;</div></div>
     <div class="stat"><div class="k">Storage</div><div class="v" id="sCard">&ndash;</div><div class="s" id="sCard2">&nbsp;</div></div>
   </div>
+
+  <nav class="tabs">
+    <button class="tab" data-view="logs">Roast logs</button>
+    <button class="tab" data-view="profiles">Profiles</button>
+    <button class="tab" data-view="files">All files</button>
+  </nav>
 
   <div class="toolbar">
     <div class="crumbs" id="crumbs"></div>
@@ -119,7 +135,15 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 </div>
 
 <script>
-let currentPath = '/';
+// Each tab is a folder on the stick; the page's address (#logs, #profiles, #files:/some/folder) says which
+const VIEWS = {
+  logs: { root: '/kaffelogic/roast-logs', label: 'Roast logs', upload: false },
+  profiles: { root: '/kaffelogic/roast-profiles', label: 'Profiles', upload: true },
+  files: { root: '/', label: 'Stick', upload: true },
+};
+let view = 'logs';
+let currentPath = VIEWS.logs.root;
+let pendingTimer, listSeq = 0, listing = false;
 const $ = id => document.getElementById(id);
 
 function el(tag, cls, text) {
@@ -136,6 +160,24 @@ function formatBytes(b) {
 }
 function fmtDate(t) {
   return new Date(t * 1000).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+// "just now", "12m ago", "8h ago", "3d ago"; older than 30 days: the date
+function fmtAgo(t) {
+  const s = Date.now() / 1000 - t;
+  if (s < 0 || s >= 30 * 86400) return new Date(t * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  return Math.floor(s / 86400) + 'd ago';
+}
+function fmtMinSec(s) { s = Math.round(s); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
+// "log0065 · Level 3 · 9:39 roast · FC 8:15"
+function logDetails(f) {
+  const parts = [f.name.replace(/\.klog$/i, '')];
+  if (f.level) { const l = parseFloat(f.level); parts.push('Level ' + (isNaN(l) ? f.level : l)); }
+  if (f.roastEnd > 0) parts.push(fmtMinSec(f.roastEnd) + ' roast');
+  if (f.firstCrack > 0) parts.push('FC ' + fmtMinSec(f.firstCrack));
+  return parts.join(' · ');
 }
 function msg(text, kind) { const m = $('msg'); m.textContent = text || ''; m.className = text ? kind || 'err' : ''; }
 function setStat(id, text, sub, dot) {
@@ -170,9 +212,10 @@ function updateCrumbs() {
     const a = el('a', '', label); a.href = '#'; a.onclick = () => { navigateTo(path); return false; };
     c.appendChild(a);
   };
-  const parts = currentPath.split('/').filter(x => x);
-  add('Stick', '/', parts.length === 0);
-  let p = '';
+  const root = VIEWS[view].root;
+  const parts = currentPath.slice(root.length).split('/').filter(x => x);
+  add(VIEWS[view].label, root, parts.length === 0);
+  let p = root === '/' ? '' : root;
   parts.forEach((part, i) => {
     p += '/' + part;
     c.appendChild(el('span', 'sep', '/'));
@@ -180,32 +223,75 @@ function updateCrumbs() {
   });
 }
 
-function navigateTo(path) { currentPath = path || '/'; msg(''); updateCrumbs(); refreshFiles(); }
+function hashFor(v, path) { return '#' + v + (path === VIEWS[v].root ? '' : ':' + encodeURIComponent(path)); }
+function go(v, path) {
+  const h = hashFor(v, path || VIEWS[v].root);
+  if (location.hash === h) render(); else location.hash = h;     // render() runs on hashchange
+}
+function navigateTo(path) { go(view, path || VIEWS[view].root); }
+function render() {
+  const h = location.hash.slice(1), k = h.indexOf(':');
+  const v = VIEWS[k < 0 ? h : h.slice(0, k)] ? (k < 0 ? h : h.slice(0, k)) : 'logs';
+  let path = VIEWS[v].root;
+  if (k >= 0) { try { path = decodeURIComponent(h.slice(k + 1)); } catch (e) {} }
+  if (!path.startsWith(VIEWS[v].root)) path = VIEWS[v].root;
+  view = v;
+  currentPath = path;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.dataset.view === v));
+  $('uploadBtn').hidden = !VIEWS[v].upload;
+  msg('');
+  $('files').replaceChildren();
+  $('empty').hidden = true;
+  updateCrumbs();
+  refreshFiles();
+}
 
-function refreshFiles() {
-  fetch('/list?path=' + encodeURIComponent(currentPath)).then(r => r.json()).then(data => {
+// background = a timed refresh: skipped while a listing is still on its way, and a failure keeps the list shown
+function refreshFiles(background) {
+  if (background && listing) return;
+  const seq = ++listSeq, path = currentPath;
+  listing = true;
+  clearTimeout(pendingTimer);
+  fetch('/list?path=' + encodeURIComponent(path)).then(r => r.json()).then(data => {
+    if (seq !== listSeq) return;                                  // the user has moved on
+    msg('');
     const body = $('files');
     body.replaceChildren();
-    if (currentPath !== '/') {
+    if (currentPath !== VIEWS[view].root) {
       const tr = el('tr'), td = el('td', 'name');
       const a = el('a', '', '..'); a.onclick = () => { const p = currentPath.split('/').filter(x => x); p.pop(); navigateTo('/' + p.join('/')); };
       td.append(el('span', 'ico', '↰'), a);
       tr.append(td, el('td', 'num'), el('td', 'when col-when'), el('td'));
       body.appendChild(tr);
     }
-    data.sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+    // Roast logs: newest first
+    const isLogs = data.some(f => f.log);
+    data.sort((a, b) => (b.dir - a.dir) || (isLogs ? -1 : 1) * a.name.localeCompare(b.name, undefined, { numeric: true }));
     data.forEach(f => {
       const tr = el('tr');
       const name = el('td', 'name');
+      const whenTd = el('td', 'when col-when');
       if (f.dir) {
         const a = el('a', '', f.name); a.onclick = () => navigateTo(f.path);
         name.append(el('span', 'ico', '\u{1F4C1}'), a);
+      } else if (f.log) {
+        const sub = el('div', 'sub', logDetails(f));
+        if (f.live) {
+          sub.append(' · ', el('span', 'live', 'Roasting now'));
+          whenTd.textContent = 'Roasting now';
+        } else if (f.pending) {
+          sub.append(' · reading…');
+        }
+        if (!f.live && f.roasted) {
+          sub.append(el('span', 'ago', ' · ' + fmtAgo(f.roasted)));
+          whenTd.textContent = fmtAgo(f.roasted);
+          whenTd.title = 'Roasted ' + fmtDate(f.roasted);
+        }
+        name.append(el('span', 'ico', '\u{1F4C4}'), el('span', 'title', f.profile || f.name), sub);
       } else {
         name.append(el('span', 'ico', '\u{1F4C4}'), document.createTextNode(f.name));
+        if (f.mtime > 1000000000 && !f.name.toLowerCase().endsWith('.klog')) whenTd.textContent = fmtDate(f.mtime);
       }
-      let when = '';
-      if (f.roasted) when = 'Roasted ' + fmtDate(f.roasted);
-      else if (!f.dir && f.mtime > 1000000000 && !f.name.toLowerCase().endsWith('.klog')) when = fmtDate(f.mtime);
       const act = el('td', 'act');
       if (!f.dir) {
         const d = el('button', 'link', 'Download');
@@ -214,11 +300,17 @@ function refreshFiles() {
         x.onclick = () => deleteFile(f.path);
         act.append(d, x);
       }
-      tr.append(name, el('td', 'num', f.dir ? '' : formatBytes(f.size)), el('td', 'when col-when', when), act);
+      tr.append(name, el('td', 'num', f.dir ? '' : formatBytes(f.size)), whenTd, act);
       body.appendChild(tr);
     });
     $('empty').hidden = data.length > 0;
-  }).catch(() => msg('Could not read this folder'));
+    // The dongle reads the logs in the background: ask again until all are in
+    if (data.some(f => f.pending)) pendingTimer = setTimeout(() => refreshFiles(true), 3000);
+  }).catch(() => {
+    if (seq !== listSeq) return;
+    if (!background) msg('Could not read this folder. Trying again…');
+    pendingTimer = setTimeout(() => refreshFiles(true), 3000);
+  }).finally(() => { if (seq === listSeq) listing = false; });
 }
 
 function deleteFile(path) {
@@ -242,16 +334,17 @@ $('fileInput').onchange = () => {
     .finally(() => { $('uploadBtn').disabled = false; $('fileInput').value = ''; refreshFiles(); refreshStatus(); });
 };
 $('refreshBtn').onclick = () => { refreshFiles(); refreshStatus(); };
+document.querySelectorAll('.tab').forEach(t => { t.onclick = () => go(t.dataset.view); });
+window.addEventListener('hashchange', render);
 $('rebootLink').onclick = () => {
   if (confirm('Reboot the dongle? The roaster loses the stick for a few seconds.')) fetch('/reboot', { method: 'POST' });
   return false;
 };
 
-updateCrumbs();
-refreshFiles();
+render();
 refreshStatus();
 setInterval(refreshStatus, 3000);
-setInterval(refreshFiles, 30000);
+setInterval(() => refreshFiles(true), 30000);
 </script>
 </body>
 </html>

@@ -8,3 +8,4 @@ USBESPKL*
 .DS_Store
 !docs/flash/*.bin
 conlog*.txt
+build/

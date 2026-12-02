@@ -2368,6 +2368,10 @@ void setup() {
     WiFi.mode(WIFI_STA);
     WiFi.setHostname(cfg.hostname.c_str());
     WiFi.setAutoReconnect(true);
+    // Several access points with the same name (mesh, office): scan every channel and join the strongest, also on
+    // reconnects. The default joins the first one found, often a distant one.
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
     WiFi.begin(cfg.ssid.c_str(), cfg.psk.c_str());
     WiFi.setSleep(true);                                      // modem sleep: much less power/heat, ~0.1 s latency
     for (int i = 0; i < 32 && WiFi.status() != WL_CONNECTED; i++) {   // up to 8 s, then the stick starts anyway

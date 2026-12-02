@@ -59,7 +59,7 @@ extern "C" {          // same include order as the core's SD library (sd_diskio.
 #include "mbedtls/base64.h"
 #include "webui.h"
 
-#define KLDONGLE_VERSION "1.3.2"
+#define KLDONGLE_VERSION "1.3.3"
 
 // ------------------------------------------------------------------ T-Dongle-S3 pins
 #define PIN_SD_CLK 12
@@ -87,7 +87,6 @@ static const uint32_t ROAST_DATE_GIVEUP_MS = 60000;   // stop trying to add roas
 static const uint32_t ROAST_IDLE_MS  = 5000;    // newest log did not grow for this long = roast finished (it grows every second)
 static const uint32_t WRITE_IDLE_MS  = 1000;    // write window closes after this much idle time (batches Studio pushes)
 static const size_t   UPLOAD_RAM_MAX = 64 * 1024; // web uploads up to this size are buffered first -> shortest window
-static const size_t   PUSH_MAX       = 256 * 1024;
 static const size_t   OVERLAY_MAX_FILE = 2048;
 static const size_t   OVERLAY_MAX_FILES = 8;
 
@@ -162,6 +161,9 @@ static bool gWriteWin = false;        // stick detached from the roaster, FatFs 
 static uint32_t gLastFsWrite = 0;
 static FIL gSassiFil, gWebFil, gWrFil, gUpFil, gTmpFil;
 static bool gUploadOpen = false;          // upload streaming into a tmp file (large uploads only)
+static FIL gPushFil;
+static bool gPushOpen = false;            // Studio push streaming into a tmp file
+static String gPushTmp;
 static bool gUpBuffering = false;         // upload still collecting in RAM
 static std::vector<uint8_t> gUpBuf;
 static String gUploadRel, gUploadTmp;
@@ -721,7 +723,7 @@ void finishWrite(bool force) {
   if (gWriteWin && gFsDepth == 0) {
     uint32_t idle = millis() - gLastFsWrite;
     bool hostWants = gUsbStarted && gHostWriteAttempts != gWinAttempts;   // roaster tried to write: return it now
-    bool go = force || hostWants || (idle >= WRITE_IDLE_MS && (!gUploadOpen || idle >= 15000));
+    bool go = force || hostWants || (idle >= WRITE_IDLE_MS && (!(gUploadOpen || gPushOpen) || idle >= 15000));
     if (go) {
       if (hostWants) klog("WARNING: the roaster tried to write while the stick was away - returning it now");
       if (gUploadOpen) {
@@ -729,6 +731,12 @@ void finishWrite(bool force) {
         f_unlink(fp(gUploadTmp).c_str());
         gUploadOpen = false;
         klog("upload abandoned: %s", gUploadRel.c_str());
+      }
+      if (gPushOpen) {
+        f_close(&gPushFil);
+        f_unlink(fp(gPushTmp).c_str());
+        gPushOpen = false;
+        klog("Studio save abandoned: %s", gPushTmp.c_str());
       }
       f_mount(nullptr, gDrv, 0);
       gFsOk = false;
@@ -945,8 +953,51 @@ class Session {
   bool pushActive = false;
   String pushPath;
   int pushSeq = 0;
-  bool pushOverflow = false;
-  std::vector<uint8_t> pushBuf;
+  bool pushToCard = false;            // profiles and finished logs: streamed into a tmp file on the card
+  int pushErr = OC_OK;
+  uint32_t pushBytes = 0;
+  std::vector<uint8_t> pushBuf;       // anything else: Studio-only files, small, kept in RAM
+
+  // A whole log (~100 KB) does not fit in RAM (~75 KB free), so pushes to the card are written as they arrive.
+  void pushAbort() {
+    FsUse u;
+    if (gPushOpen) { f_close(&gPushFil); f_unlink(fp(gPushTmp).c_str()); gPushOpen = false; }
+  }
+  int pushOpen(const String& path) {
+    FsUse u;
+    if (!u.ok) return OC_SYS_ERR;
+    int r = beginWrite();
+    if (r != OC_OK) return r;
+    fatMkdirs(parentOf(path));
+    gPushTmp = path + ".tmp~";
+    if (f_open(&gPushFil, fp(gPushTmp).c_str(), FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) return OC_CANNOT_SAVE;
+    gPushOpen = true;
+    gLastFsWrite = millis();
+    return OC_OK;
+  }
+  int pushWrite(const uint8_t* d, size_t n) {
+    FsUse u;
+    if (!gPushOpen) return OC_BUSY;                           // the window closed (the roaster wanted the stick)
+    UINT bw = 0;
+    if (f_write(&gPushFil, d, n, &bw) != FR_OK || bw != n) return OC_CANNOT_SAVE;
+    gLastFsWrite = millis();
+    return OC_OK;
+  }
+  int pushFinish(const String& path, uint32_t mtime) {
+    FsUse u;
+    if (!gPushOpen) return OC_BUSY;
+    gPushOpen = false;
+    bool ok = f_close(&gPushFil) == FR_OK;
+    if (ok) { f_unlink(fp(path).c_str()); ok = f_rename(fp(gPushTmp).c_str(), fp(path).c_str()) == FR_OK; }
+    if (!ok) { f_unlink(fp(gPushTmp).c_str()); return OC_CANNOT_SAVE; }
+    if (mtime) {
+      FILINFO fno;
+      epochToFat(mtime, fno.fdate, fno.ftime);
+      f_utime(fp(path).c_str(), &fno);
+    }
+    gLastFsWrite = millis();
+    return OC_OK;
+  }
   // folder change detection
   uint32_t sigAt = 0;
   uint64_t sig = 0;
@@ -1180,36 +1231,53 @@ class Session {
       if (!normPath(g(2), path)) { send(ack, { g(2), String(OC_NOT_VALID) }); return; }
       int action = g(3).toInt();
       int seq = g(5).length() ? g(5).toInt() : 1;
-      if (seq == 1) { pushActive = true; pushPath = path; pushSeq = 1; pushOverflow = false; pushBuf.clear(); }
+      if (seq == 1) {
+        if (gPushOpen) pushAbort();                           // an unfinished earlier push
+        pushActive = true; pushPath = path; pushSeq = 1; pushBytes = 0; pushErr = OC_OK;
+        pushBuf.clear();
+        String l = lower(path);
+        pushToCard = inImage(path);
+        if (typ == T_B_FILE_PUSH) pushErr = OC_DENIED;
+        else if (pushToCard) {
+          bool profile = l.startsWith(String(PROFILE_DIR) + "/") && l.endsWith(".kpro");
+          bool log = l.startsWith(String(LOG_DIR) + "/") && l.endsWith(".klog");
+          if (!profile && !log) pushErr = OC_DENIED;
+          else if (log && gRoasting && baseOf(path).equalsIgnoreCase(gRoastName)) pushErr = OC_BUSY;   // still being written
+        }
+      }
       if (!pushActive || path != pushPath || seq != pushSeq) {
+        if (pushActive && pushToCard) pushAbort();
         pushActive = false;
         pushBuf.clear();
         send(ack, { path, String(OC_SEQ_ERR) });
         return;
       }
-      String b64 = g(6);
-      size_t old = pushBuf.size(), cap = b64.length() * 3 / 4 + 4, olen = 0;
-      if (old + cap > PUSH_MAX) {
-        pushOverflow = true;
-      } else {
-        pushBuf.resize(old + cap);
-        if (mbedtls_base64_decode(pushBuf.data() + old, cap, &olen, (const unsigned char*)b64.c_str(), b64.length()) != 0) olen = 0;
-        pushBuf.resize(old + olen);
-      }
       pushSeq++;
+      String b64 = g(6);
+      if (pushErr == OC_OK && b64.length()) {
+        size_t cap = b64.length() * 3 / 4 + 4, olen = 0;
+        if (!pushToCard && pushBuf.size() + cap > OVERLAY_MAX_FILE + 8) {
+          pushErr = OC_CANNOT_SAVE;                            // Studio-only files are small; never buffer a big one
+        } else {
+          std::vector<uint8_t> dec(cap);
+          if (mbedtls_base64_decode(dec.data(), cap, &olen, (const unsigned char*)b64.c_str(), b64.length()) != 0) pushErr = OC_NOT_VALID;
+          else if (pushToCard) {
+            if (!gPushOpen) pushErr = pushOpen(path);
+            if (pushErr == OC_OK) pushErr = pushWrite(dec.data(), olen);
+          } else pushBuf.insert(pushBuf.end(), dec.begin(), dec.begin() + olen);
+          pushBytes += olen;
+        }
+        if (pushErr != OC_OK && pushToCard) pushAbort();
+      }
       if (!(action & OC_LAST)) { send(T_ACK, {}); return; }
       pushActive = false;
-      int oc;
-      if (typ == T_B_FILE_PUSH) {
-        oc = OC_DENIED;
-      } else if (pushOverflow) {
-        oc = OC_CANNOT_SAVE;
-      } else {
-        uint32_t mt = 0;
-        if (!parseDt(g(4), mt)) mt = timeValid() ? (uint32_t)time(nullptr) : 0;
-        oc = stWrite(path, pushBuf, mt);
-      }
-      klog("push %s %u bytes -> outcome %d", path.c_str(), (unsigned)pushBuf.size(), oc);
+      uint32_t mt = 0;
+      if (!parseDt(g(4), mt)) mt = timeValid() ? (uint32_t)time(nullptr) : 0;
+      int oc = pushErr;
+      if (oc == OC_OK && pushToCard) oc = gPushOpen ? pushFinish(path, mt) : fatWriteFile(path, nullptr, 0, mt, false);   // empty file
+      else if (oc == OC_OK) oc = stWrite(path, pushBuf, mt);
+      if (oc != OC_OK && pushToCard) pushAbort();
+      klog("push %s %u bytes -> outcome %d", path.c_str(), (unsigned)pushBytes, oc);
       pushBuf.clear();
       pushBuf.shrink_to_fit();
       send(ack, { path, String(oc) });

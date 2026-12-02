@@ -59,7 +59,7 @@ extern "C" {          // same include order as the core's SD library (sd_diskio.
 #include "mbedtls/base64.h"
 #include "webui.h"
 
-#define KLDONGLE_VERSION "1.3.3"
+#define KLDONGLE_VERSION "1.4.0"
 
 // ------------------------------------------------------------------ T-Dongle-S3 pins
 #define PIN_SD_CLK 12
@@ -211,11 +211,33 @@ static String gPendName;                     // roast whose start is known only 
 static uint32_t gPendStartMs = 0;
 // What the web page shows for a log, read in the background and remembered in RAM against the log's size (see
 // logScanTick). roastEnd/firstCrack -1 = not in the log.
-struct LogInfo { char name[16]; uint32_t size, roasted; char profile[40], level[12]; float roastEnd, firstCrack; };
+struct LogInfo { char name[16]; uint32_t size, roasted; char profile[40], level[12]; float roastEnd, firstCrack;
+                 char notes[48]; bool notesMore; };   // notes: the start of Studio's tasting_notes
 static LogInfo gLogInfo[200];
 static int gLogInfoN = 0;
-struct LogScan { bool active; uint32_t pos; char pre[64]; int pl; bool inData; LogInfo info; };
+struct LogScan { bool active; uint32_t pos; char pre[64]; int pl; bool longLine, inData; LogInfo info; };
 static LogScan gLogScan;
+
+// The roast in progress (and, for a few minutes, the one just finished): for the web page's live card and the LED.
+static const int LIVE_PROF_MAX = 144;           // roast_profile numbers: 6 per point, 24 points
+static const uint32_t LIVE_DONE_MS = 5 * 60 * 1000;   // "roast done" shows this long
+static const float COOL_TYPICAL_S = 270;        // cooling: 4.2-5.1 min in practice (ends near 30 C)
+struct LiveRoast {
+  char name[16], profile[40], level[12];
+  float levels[12]; int nLevels;
+  bool inData;
+  int colTemp, colRor, colPower;
+  float endTime;                                // predicted roast end (log seconds): where the profile reaches the level
+  float t, temp, ror, power;                    // newest data line
+  uint32_t lineMs;                              // when it was read
+  float roastEnd, firstCrack;                   // marks seen in the log
+  uint32_t pos;                                 // read up to here (always a line start)
+  uint32_t doneMs;                              // when the roast finished; 0 = still running
+};
+static LiveRoast gRoastLive;
+static float gLiveProf[LIVE_PROF_MAX];
+static int gLiveProfN = 0;
+static char gLiveLine[1600];
 
 static char gLog[8192];
 static size_t gLogHead = 0;
@@ -1588,6 +1610,16 @@ static void logInfoStore(const LogInfo& info) {
   *t = info;
 }
 
+// A cut-off string must not end in half a UTF-8 character (the page would show a replacement character)
+static void utf8Trim(char* z) {
+  int n = strlen(z), k = n;
+  while (k > 0 && ((uint8_t)z[k - 1] & 0xC0) == 0x80) k--;
+  if (k == 0 || !((uint8_t)z[k - 1] & 0x80)) return;
+  uint8_t lead = z[k - 1];
+  int need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+  if (n - (k - 1) < need) z[k - 1] = 0;
+}
+
 static void logScanLine(LogScan& s) {
   const char* p = s.pre;
   LogInfo& i = s.info;
@@ -1595,6 +1627,12 @@ static void logScanLine(LogScan& s) {
     if (!strncmp(p, "profile_short_name:", 19)) { strncpy(i.profile, p + 19, sizeof i.profile - 1); i.profile[sizeof i.profile - 1] = 0; }
     else if (!strncmp(p, "roasting_level:", 15)) { strncpy(i.level, p + 15, sizeof i.level - 1); i.level[sizeof i.level - 1] = 0; }
     else if (!strncmp(p, "roast_date:", 11)) i.roasted = parseRoastDate(p + 11);
+    else if (!strncmp(p, "tasting_notes:", 14)) {
+      strncpy(i.notes, p + 14, sizeof i.notes - 1);
+      i.notes[sizeof i.notes - 1] = 0;
+      utf8Trim(i.notes);
+      i.notesMore = s.longLine || strlen(p + 14) > strlen(i.notes);
+    }
     else if (!strncmp(p, "time\t", 5)) s.inData = true;
   } else if (p[0] == '!') {
     if (!strncmp(p, "!roast_end:", 11)) i.roastEnd = atof(p + 11);      // the last one counts, as in rewriteFinishedLog
@@ -1640,10 +1678,11 @@ void logScanTick() {
       for (UINT b = 0; b < br; b++) {
         char ch = (char)gWebBuf[b];
         if (ch == '\r') continue;
-        if (ch != '\n') { if (s.pl < (int)sizeof s.pre - 1) s.pre[s.pl++] = ch; continue; }
+        if (ch != '\n') { if (s.pl < (int)sizeof s.pre - 1) s.pre[s.pl++] = ch; else s.longLine = true; continue; }
         s.pre[s.pl] = 0;
         logScanLine(s);
         s.pl = 0;
+        s.longLine = false;
       }
       s.pos += br;
       if (br == 0 || s.pos >= s.info.size) {
@@ -2128,6 +2167,184 @@ bool webRel(const char* arg, String& rel) {
   return true;
 }
 
+// ------------------------------------------------------------------ live roast
+// Follows the log being roasted, about once a second: the header (profile, level, the predicted end), the newest data
+// line, and the marks. The roaster ends the roast where its profile curve reaches the level's temperature (checked
+// on 6 logs: within 1 s), so the end time is known from the start.
+static int parseFloats(const char* p, float* out, int max) {
+  int n = 0;
+  while (*p && n < max) {
+    char* e;
+    float v = strtof(p, &e);
+    if (e == p) break;
+    out[n++] = v;
+    p = e;
+    while (*p == ',' || *p == ' ') p++;
+  }
+  return n;
+}
+
+static float bez(float p0, float p1, float p2, float p3, float t) {
+  float u = 1 - t;
+  return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3;
+}
+
+// roast_profile: per point x, y, left handle x, y, right handle x, y. roast_levels: end temperature per level
+// 0, 1, 2 ... (fractional levels in between).
+static float predictRoastEnd() {
+  LiveRoast& L = gRoastLive;
+  float lv = atof(L.level);
+  if (L.nLevels < 1 || gLiveProfN < 12 || lv < 0) return -1;
+  int i = min((int)lv, L.nLevels - 1), j = min(i + 1, L.nLevels - 1);
+  float endT = L.levels[i] + (lv - (int)lv) * (L.levels[j] - L.levels[i]);
+  for (int k = 0; k + 11 < gLiveProfN; k += 6) {
+    const float* a = gLiveProf + k;
+    const float* b = a + 6;
+    for (int st = 0; st <= 200; st++) {
+      float t = st / 200.0f;
+      if (bez(a[1], a[5], b[3], b[1], t) >= endT) return bez(a[0], a[4], b[2], b[0], t);
+    }
+  }
+  return -1;                                                   // the profile never gets there
+}
+
+static void liveLine(char* p) {
+  LiveRoast& L = gRoastLive;
+  if (!L.inData) {
+    if (!strncmp(p, "profile_short_name:", 19)) strncpy(L.profile, p + 19, sizeof L.profile - 1);
+    else if (!strncmp(p, "roasting_level:", 15)) strncpy(L.level, p + 15, sizeof L.level - 1);
+    else if (!strncmp(p, "roast_levels:", 13)) L.nLevels = parseFloats(p + 13, L.levels, 12);
+    else if (!strncmp(p, "roast_profile:", 14)) gLiveProfN = parseFloats(p + 14, gLiveProf, LIVE_PROF_MAX);
+    else if (!strncmp(p, "time\t", 5)) {                     // column names: "#=temp" etc. (flags before the name)
+      int col = 0;
+      for (char* c = strtok(p, "\t"); c; c = strtok(nullptr, "\t"), col++) {
+        while (*c == '#' || *c == '=' || *c == '^') c++;
+        if (!strcmp(c, "temp")) L.colTemp = col;
+        else if (!strcmp(c, "actual_ROR")) L.colRor = col;
+        else if (!strcmp(c, "power_kW")) L.colPower = col;
+      }
+      L.inData = true;
+      utf8Trim(L.profile);
+      L.endTime = predictRoastEnd();
+    }
+    return;
+  }
+  if (p[0] == '!') {
+    if (!strncmp(p, "!roast_end:", 11)) L.roastEnd = atof(p + 11);
+    else if (!strncmp(p, "!first_crack:", 13) && L.firstCrack < 0) L.firstCrack = atof(p + 13);
+    return;
+  }
+  if (!isdigit((unsigned char)p[0])) return;
+  float v[24];
+  int n = 0;
+  for (char* c = p; n < 24;) {
+    char* e;
+    v[n++] = strtof(c, &e);
+    if (e == c) { n--; break; }
+    c = e;
+    while (*c == '\t' || *c == ' ') c++;
+    if (!*c) break;
+  }
+  if (n < 2 || v[0] < L.t) return;
+  L.t = v[0];
+  L.temp = L.colTemp >= 0 && L.colTemp < n ? v[L.colTemp] : NAN;
+  L.ror = L.colRor >= 0 && L.colRor < n ? v[L.colRor] : NAN;
+  L.power = L.colPower >= 0 && L.colPower < n ? v[L.colPower] : NAN;
+  L.lineMs = millis();
+}
+
+void liveRoastTick() {
+  LiveRoast& L = gRoastLive;
+  if (!gRoasting) {
+    if (L.name[0] && !L.doneMs) L.doneMs = millis() | 1;
+    return;
+  }
+  if (gWriteWin) return;
+  if (strcmp(L.name, gRoastName) != 0) {                       // a new roast
+    memset(&L, 0, sizeof L);
+    strncpy(L.name, gRoastName, sizeof L.name - 1);
+    L.colTemp = L.colRor = L.colPower = -1;
+    L.endTime = L.roastEnd = L.firstCrack = L.t = -1;
+    L.temp = L.ror = L.power = NAN;
+    gLiveProfN = 0;
+  }
+  FsUse u;
+  if (!u.ok || f_open(&gWebFil, fp(String(LOG_DIR) + "/" + L.name).c_str(), FA_READ) != FR_OK) return;
+  if (f_lseek(&gWebFil, L.pos) == FR_OK) {
+    uint32_t at = L.pos;
+    int len = 0;
+    bool stop = false;
+    for (int k = 0; k < 8 && !stop; k++) {                     // up to 32 KB: catches up quickly after a reboot
+      UINT br = 0;
+      if (f_read(&gWebFil, gWebBuf, sizeof gWebBuf, &br) != FR_OK || br == 0) break;
+      for (UINT b = 0; b < br; b++) {
+        char ch = (char)gWebBuf[b];
+        if (ch == 0) { stop = true; break; }                   // not written yet: read this line again next time
+        at++;
+        if (ch == '\r') continue;
+        if (ch != '\n') { if (len < (int)sizeof gLiveLine - 1) gLiveLine[len++] = ch; continue; }
+        gLiveLine[len] = 0;
+        liveLine(gLiveLine);
+        len = 0;
+        L.pos = at;
+      }
+    }
+  }
+  f_close(&gWebFil);
+}
+
+static String jnum(float v, int dec = 1) { return isnan(v) ? String("null") : String(v, dec); }
+
+void handleLive() {
+  LiveRoast& L = gRoastLive;
+  if (!L.name[0] || (L.doneMs && millis() - L.doneMs > LIVE_DONE_MS)) {
+    web.send(200, "application/json", "{\"phase\":\"idle\"}");
+    return;
+  }
+  const char* phase = L.doneMs ? "done" : L.roastEnd >= 0 ? "cooling" : "roasting";
+  String o = String("{\"phase\":\"") + phase + "\",\"name\":\"" + jsonEsc(L.name) + "\",\"profile\":\"" + jsonEsc(L.profile) +
+             "\",\"level\":\"" + jsonEsc(L.level) + "\",\"t\":" + jnum(L.t) + ",\"temp\":" + jnum(L.temp) +
+             ",\"ror\":" + jnum(L.ror) + ",\"power\":" + jnum(L.power, 2) + ",\"endTime\":" + jnum(L.endTime) +
+             ",\"roastEnd\":" + jnum(L.roastEnd) + ",\"firstCrack\":" + jnum(L.firstCrack) +
+             ",\"coolTypical\":" + String(COOL_TYPICAL_S, 0) +
+             ",\"age\":" + String(L.lineMs ? (millis() - L.lineMs) / 1000.0f : -1.0f, 1) +
+             ",\"doneAgo\":" + String(L.doneMs ? (millis() - L.doneMs) / 1000 : 0) + "}";
+  web.send(200, "application/json", o);
+}
+
+// The whole tasting_notes line of a log (Studio's "About this file"); line breaks are written as "\v"
+void handleNotes() {
+  String rel;
+  if (!webRel("file", rel)) return;
+  FsUse u;
+  if (!u.ok || f_open(&gWebFil, fp(rel).c_str(), FA_READ) != FR_OK) { web.send(404, "text/plain", "File not found"); return; }
+  String notes;
+  char pre[16];
+  int pl = 0;
+  bool inNotes = false, done = false;
+  for (uint32_t read = 0; read < 65536 && !done;) {
+    UINT br = 0;
+    if (f_read(&gWebFil, gWebBuf, sizeof gWebBuf, &br) != FR_OK || br == 0) break;
+    read += br;
+    for (UINT b = 0; b < br && !done; b++) {
+      char ch = (char)gWebBuf[b];
+      if (ch == '\n') {
+        if (inNotes) done = true;
+        pl = 0;
+        continue;
+      }
+      if (inNotes) { if (ch != '\r' && notes.length() < 8192) notes += ch; continue; }
+      if (pl < 14) {
+        pre[pl++] = ch;
+        if (pl == 14 && !memcmp(pre, "tasting_notes:", 14)) inNotes = true;
+        if (pl == 5 && !memcmp(pre, "time\t", 5)) done = true;  // the data starts: no notes
+      }
+    }
+  }
+  f_close(&gWebFil);
+  web.send(200, "text/plain; charset=utf-8", notes);
+}
+
 void handleList() {
   String rel;
   if (!webRel("path", rel)) return;
@@ -2154,7 +2371,8 @@ void handleList() {
       if (gRoasting && n == gRoastName) out += ",\"live\":true";
       else if (!i) out += ",\"pending\":true";                 // not read yet: the page asks again shortly
       else out += ",\"profile\":\"" + jsonEsc(i->profile) + "\",\"level\":\"" + jsonEsc(i->level) +
-                  "\",\"roastEnd\":" + String(i->roastEnd, 1) + ",\"firstCrack\":" + String(i->firstCrack, 1);
+                  "\",\"roastEnd\":" + String(i->roastEnd, 1) + ",\"firstCrack\":" + String(i->firstCrack, 1) +
+                  (i->notes[0] ? ",\"notes\":\"" + jsonEsc(i->notes) + "\"" + (i->notesMore ? ",\"notesMore\":true" : "") : String(""));
     }
     out += "}";
   });
@@ -2303,6 +2521,8 @@ void setupWeb() {
   web.on("/download", HTTP_GET, handleDownload);
   web.on("/delete", HTTP_DELETE, handleDelete);
   web.on("/upload", HTTP_POST, handleUploadDone, handleUploadData);
+  web.on("/live", HTTP_GET, handleLive);
+  web.on("/notes", HTTP_GET, handleNotes);
   web.on("/log", HTTP_GET, []() { web.send(200, "text/plain; charset=utf-8", logText()); });
   web.on("/reboot", HTTP_POST, []() {
     web.send(200, "text/plain", "Rebooting");
@@ -2327,35 +2547,48 @@ void startNet() {
 }
 
 // ------------------------------------------------------------------ status LED
+// One colour per state, slow changes only; fast blinking means a problem.
+//   white breathing: starting      dim green: ready (WiFi)       purple: Studio connected    dim amber: no WiFi
+//   white: saving (stick away)     red/orange breathing: roasting (faster in the last 30 s)
+//   blue breathing: cooling        green breathing: roast done (5 min)                        red blink: no storage
+static float breath(float periodS) {                          // 0..1..0, smooth
+  float ph = fmodf(millis() / 1000.0f, periodS) / periodS;
+  return 0.5f - 0.5f * cosf(2.0f * PI * ph);
+}
+
+static void ledShow(uint8_t r, uint8_t g, uint8_t b, uint8_t br) {
+  static uint32_t last = 0xFFFFFFFF;
+  uint32_t key = (uint32_t)r << 24 | (uint32_t)g << 16 | (uint32_t)b << 8 | br;
+  if (key == last) return;
+  last = key;
+  setLED(r, g, b, br);
+}
+
+void ledStarting() {                                          // setup: a slow white pulse
+  uint8_t v = 20 + (uint8_t)(140 * breath(2.0f));
+  ledShow(v, v, v, 6);
+}
+
 void ledTick() {
   static uint32_t last = 0;
-  static int lastState = -1;
-  int st;
-  if (!gSdOk || gNoFs) st = 0;
-  else if (gWriteWin) st = 1;
-  else if (gRoasting) st = 2;
-  else if (gStudioConnected) st = 3;
-  else if (WiFi.status() == WL_CONNECTED) st = 4;
-  else st = 5;
-  bool animated = st == 0 || st == 2 || st == 5;
-  if (millis() - last < (st == 2 ? 30u : 250u)) return;
+  if (millis() - last < 30) return;
   last = millis();
-  if (st == lastState && !animated) return;
-  lastState = st;
-  bool on = !animated || ((millis() / 500) & 1);
-  switch (st) {
-    case 0: setLED(on ? 128 : 0, 0, 0, 20); break;            // red blink: no SD card, or card not formatted
-    case 1: setLED(128, 128, 0, 8); break;                    // yellow: writing (stick away from the roaster)
-    case 2: {                                                 // roasting: breathe orange <-> red (4 s cycle)
-      float ph = (millis() % 4000) / 4000.0f;
-      float k = 0.5f - 0.5f * cosf(2.0f * PI * ph);           // 0 = red, 1 = orange
-      setLED(255, (uint8_t)(90 * k), 0, 8);
-      break;
-    }
-    case 3: setLED(0, 128, 128, 8); break;                    // cyan: Studio connected
-    case 4: setLED(0, 0, 128, 8); break;                      // blue: WiFi connected
-    case 5: setLED(0, on ? 128 : 0, 0, 8); break;             // green blink: USB stick only, no WiFi
+  const LiveRoast& L = gRoastLive;
+  if (!gSdOk || gNoFs) { bool on = (millis() / 500) & 1; ledShow(on ? 160 : 0, 0, 0, 20); return; }
+  if (gWriteWin) { ledShow(140, 140, 140, 6); return; }
+  if (gRoasting && L.roastEnd >= 0) {                         // cooling
+    ledShow(0, (uint8_t)(20 * breath(4)), (uint8_t)(40 + 215 * breath(4)), 8);
+    return;
   }
+  if (gRoasting) {                                            // red <-> orange; 1 s pulses in the last 30 s
+    bool nearEnd = L.endTime > 0 && L.t >= 0 && L.endTime - L.t <= 30;
+    ledShow(255, (uint8_t)(90 * breath(nearEnd ? 1.0f : 4.0f)), 0, 8);
+    return;
+  }
+  if (L.doneMs && millis() - L.doneMs < LIVE_DONE_MS) { ledShow(0, (uint8_t)(40 + 215 * breath(3)), 0, 8); return; }
+  if (gStudioConnected) { ledShow(120, 0, 160, 8); return; }
+  if (WiFi.status() == WL_CONNECTED) { ledShow(0, 160, 0, 3); return; }
+  ledShow(200, 80, 0, 4);                                     // no WiFi: USB stick only
 }
 
 // Internal flash is formatted only if it has never held a file system (no boot sector signature). A volume that
@@ -2402,7 +2635,7 @@ void setup() {
   gSdLock = xSemaphoreCreateMutex();
   gFsLock = xSemaphoreCreateRecursiveMutex();
   initLED();
-  setLED(128, 64, 0, 8);                                      // orange: starting
+  ledStarting();                                              // white: starting
   klog("KLDongle %s starting", KLDONGLE_VERSION);
 
   if (sdInit()) { gStore = STORE_SD; gBlkSectors = gCard.csd.capacity; }
@@ -2442,9 +2675,9 @@ void setup() {
     WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
     WiFi.begin(cfg.ssid.c_str(), cfg.psk.c_str());
     WiFi.setSleep(true);                                      // modem sleep: much less power/heat, ~0.1 s latency
-    for (int i = 0; i < 32 && WiFi.status() != WL_CONNECTED; i++) {   // up to 8 s, then the stick starts anyway
-      setLED(0, (i & 1) ? 128 : 0, 0, 8);
-      delay(250);
+    for (int i = 0; i < 400 && WiFi.status() != WL_CONNECTED; i++) {  // up to 8 s, then the stick starts anyway
+      ledStarting();
+      delay(20);
     }
     if (WiFi.status() == WL_CONNECTED && gFsOk) ensureIpProfile();
   } else {
@@ -2484,7 +2717,7 @@ void loop() {
     llmnrPoll();
   }
   if (millis() - tMaint > 50) { tMaint = millis(); finishWrite(false); logScanTick(); }
-  if (millis() - tDates > 1000) { tDates = millis(); roastTick(); }
+  if (millis() - tDates > 1000) { tDates = millis(); roastTick(); liveRoastTick(); }
   if (wifi && (!gIpProfileDone || !(WiFi.localIP() == gLastIp)) && millis() - tIp > 10000) {
     tIp = millis();
     if (!hostBusy(BUSY_WINDOW_MS)) ensureIpProfile();

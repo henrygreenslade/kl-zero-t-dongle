@@ -1,5 +1,5 @@
 #pragma once
-// Web page served at "/". Talks to /status, /list, /download, /delete, /upload, /log, /reboot.
+// Web page served at "/". Talks to /status, /live, /list, /notes, /download, /delete, /upload, /log, /reboot.
 
 static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 <html lang="en">
@@ -33,6 +33,25 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   .dot.roast { animation: breathe 4s ease-in-out infinite; }
   @keyframes breathe { 0%, 100% { background: #e01b1b; } 50% { background: #f08a1c; } }
 
+  .live { padding: 14px 20px 16px; border-bottom: 1px solid var(--line); background: #fff8f2; }
+  .live.cooling { background: #f1f6fd; }
+  .live.done { background: #f0f8f2; }
+  .live .top { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; }
+  .live .phase { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--accent); }
+  .live.cooling .phase { color: #2a6fdb; }
+  .live.done .phase { color: var(--ok); }
+  .live .what { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .live .lvl { color: var(--muted); font-size: 13px; }
+  .live .nums { display: flex; flex-wrap: wrap; gap: 6px 28px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .live .num .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .live .num .v { font-size: 22px; font-weight: 650; line-height: 1.2; }
+  .live .num .v small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 2px; }
+  .live .num.eta .v { color: var(--accent); }
+  .live.cooling .num.eta .v { color: #2a6fdb; }
+  .live .bar { height: 6px; border-radius: 3px; background: rgba(0,0,0,.08); margin-top: 12px; overflow: hidden; }
+  .live .bar span { display: block; height: 100%; width: 0; background: var(--accent); transition: width 1s linear; }
+  .live.cooling .bar span { background: #2a6fdb; }
+  .live.done .bar { display: none; }
   .tabs { display: flex; gap: 4px; padding: 10px 20px 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
   .tab { font: inherit; font-weight: 600; background: none; border: 0; border-bottom: 2px solid transparent;
          margin-bottom: -1px; padding: 8px 12px; color: var(--muted); cursor: pointer; white-space: nowrap; }
@@ -69,6 +88,9 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   td.name .sub { padding-left: 1.4em; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   td.name .sub .ago { display: none; }
   td.name .sub .live { color: var(--accent); font-weight: 600; }
+  td.name .note { padding-left: 1.4em; font-size: 12px; color: var(--ink); font-style: italic; cursor: pointer;
+                  white-space: pre-wrap; overflow-wrap: anywhere; }
+  td.name .note:hover { color: var(--accent); }
   td.num, th.num { text-align: right; white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
   td.when { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
   td.act { white-space: nowrap; text-align: right; }
@@ -107,6 +129,12 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <div class="stat"><div class="k">Studio</div><div class="v" id="sStudio">&ndash;</div><div class="s" id="sStudio2">&nbsp;</div></div>
     <div class="stat"><div class="k">Storage</div><div class="v" id="sCard">&ndash;</div><div class="s" id="sCard2">&nbsp;</div></div>
   </div>
+
+  <section class="live" id="live" hidden>
+    <div class="top"><span class="phase" id="lvPhase"></span><span class="what" id="lvWhat"></span><span class="lvl" id="lvLvl"></span></div>
+    <div class="nums" id="lvNums"></div>
+    <div class="bar"><span id="lvBar"></span></div>
+  </section>
 
   <nav class="tabs">
     <button class="tab" data-view="logs">Roast logs</button>
@@ -179,6 +207,80 @@ function logDetails(f) {
   if (f.firstCrack > 0) parts.push('FC ' + fmtMinSec(f.firstCrack));
   return parts.join(' · ');
 }
+// Studio's tasting notes: line breaks are stored as "\v". The list has the start; tap for the whole note.
+function noteText(t, oneLine) { return t.replace(/\\v/g, oneLine ? ' · ' : '\n').replace(/\\$/, '').trim(); }
+function noteEl(f) {
+  const n = el('div', 'note', noteText(f.notes, true) + (f.notesMore ? '…' : ''));
+  n.title = f.notesMore ? 'Tap to show the whole note' : '';
+  let full = !f.notesMore;
+  n.onclick = () => {
+    if (full) { n.textContent = noteText(f.notes, true) + (f.notesMore ? '…' : ''); full = !f.notesMore; return; }
+    fetch('/notes?file=' + encodeURIComponent(f.path)).then(r => r.ok ? r.text() : Promise.reject())
+      .then(t => { n.textContent = noteText(t, false); full = true; }).catch(() => {});
+  };
+  return n;
+}
+
+// ---- live roast card: the dongle follows the roast; between polls the clock runs on here
+let live = { phase: 'idle' }, liveAt = 0, livePhase = 'idle';
+function liveNum(k, v, unit, cls) {
+  const d = el('div', 'num' + (cls ? ' ' + cls : ''));
+  const vv = el('div', 'v', v);
+  if (unit) vv.appendChild(el('small', '', unit));
+  d.append(el('div', 'k', k), vv);
+  return d;
+}
+function drawLive() {
+  const L = live, box = $('live');
+  box.hidden = L.phase === 'idle';
+  if (box.hidden) return;
+  box.className = 'live ' + L.phase;
+  const run = L.phase !== 'done' && L.age >= 0 ? Math.min((Date.now() - liveAt) / 1000 + L.age, 15) : 0;
+  const t = Math.max(0, (L.t || 0) + run);
+  const lvl = parseFloat(L.level);
+  $('lvWhat').textContent = L.profile || L.name;
+  $('lvLvl').textContent = isNaN(lvl) ? '' : 'Level ' + lvl;
+  const nums = [];
+  let frac = 0;
+  if (L.phase === 'roasting') {
+    $('lvPhase').textContent = 'Roasting';
+    nums.push(liveNum('Time', fmtMinSec(t)));
+    if (L.temp != null) nums.push(liveNum('Temp', L.temp.toFixed(1), '°C'));
+    if (L.ror != null) nums.push(liveNum('Rate of rise', L.ror.toFixed(1), '°C/min'));
+    if (L.firstCrack > 0) nums.push(liveNum('First crack', fmtMinSec(L.firstCrack)));
+    if (L.endTime > 0) {
+      const left = L.endTime - t;
+      nums.push(liveNum('Ends in', left > 0 ? fmtMinSec(left) : 'any moment', '', 'eta'));
+      frac = t / L.endTime;
+    }
+  } else if (L.phase === 'cooling') {
+    $('lvPhase').textContent = 'Cooling';
+    const c = t - L.roastEnd, left = L.coolTypical - c;
+    nums.push(liveNum('Roast', fmtMinSec(L.roastEnd)));
+    if (L.temp != null) nums.push(liveNum('Temp', L.temp.toFixed(0), '°C'));
+    nums.push(liveNum('Cooling', fmtMinSec(c)));
+    nums.push(liveNum('Done in', left > 30 ? 'about ' + Math.ceil(left / 60) + ' min' : 'any moment', '', 'eta'));
+    frac = c / L.coolTypical;
+  } else {
+    $('lvPhase').textContent = 'Roast done';
+    if (L.roastEnd > 0) nums.push(liveNum('Roast', fmtMinSec(L.roastEnd)));
+    if (L.firstCrack > 0) nums.push(liveNum('First crack', fmtMinSec(L.firstCrack)));
+    nums.push(liveNum('Finished', L.doneAgo < 60 ? 'just now' : Math.floor(L.doneAgo / 60) + ' min ago'));
+  }
+  $('lvNums').replaceChildren(...nums);
+  $('lvBar').style.width = Math.max(0, Math.min(1, frac)) * 100 + '%';
+}
+function refreshLive() {
+  fetch('/live').then(r => r.json()).then(L => {
+    live = L; liveAt = Date.now();
+    if (L.phase !== livePhase) {                                  // roast started / ended: the list changes too
+      livePhase = L.phase;
+      if (view === 'logs') refreshFiles(true);
+    }
+    drawLive();
+  }).catch(() => {}).finally(() => setTimeout(refreshLive, live.phase === 'idle' ? 5000 : 2000));
+}
+
 function msg(text, kind) { const m = $('msg'); m.textContent = text || ''; m.className = text ? kind || 'err' : ''; }
 function setStat(id, text, sub, dot) {
   const v = $(id);
@@ -288,6 +390,7 @@ function refreshFiles(background) {
           whenTd.title = 'Roasted ' + fmtDate(f.roasted);
         }
         name.append(el('span', 'ico', '\u{1F4C4}'), el('span', 'title', f.profile || f.name), sub);
+        if (f.notes) name.appendChild(noteEl(f));
       } else {
         name.append(el('span', 'ico', '\u{1F4C4}'), document.createTextNode(f.name));
         if (f.mtime > 1000000000 && !f.name.toLowerCase().endsWith('.klog')) whenTd.textContent = fmtDate(f.mtime);
@@ -343,6 +446,8 @@ $('rebootLink').onclick = () => {
 
 render();
 refreshStatus();
+refreshLive();
+setInterval(drawLive, 1000);
 setInterval(refreshStatus, 3000);
 setInterval(() => refreshFiles(true), 30000);
 </script>

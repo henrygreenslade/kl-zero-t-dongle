@@ -41,7 +41,7 @@ dongle and plug it in again *without* the button.
 [`docs/flash/`](../docs/flash/):
 
 ```
-esptool --chip esp32s3 write-flash 0x0 kldongle-1.3.2.bin
+esptool --chip esp32s3 write-flash 0x0 kldongle-1.4.0.bin
 ```
 
 Espressif's browser tool [esptool-js](https://espressif.github.io/esptool-js/) does the same: flash address `0x0`.
@@ -117,6 +117,10 @@ makes the LED blink red, and the dongle still appears as a USB disk, so a comput
    dongle's own log. Three tabs: *Roast logs* (newest first, with profile, level, roast time, first crack and how
    long ago it was roasted), *Profiles*, and *All files* for the rest of the card. The dongle reads the logs in the
    background while the roaster leaves the stick alone, so after a reboot the details fill in within a minute or so.
+   Tasting notes added in Studio (*About this file*) show under each log; tap one to read it all.
+   While roasting, a card at the top shows time, temperature, rate of rise and when the roast will end. The end time
+   is exact: the roaster ends where its profile curve reaches the level's temperature, and the dongle works that out
+   from the log's header. Then it shows cooling (about how long is left) and, for 5 minutes, *roast done*.
 
 ![The dongle's web page: status of roaster, stick, Studio and card, and the files on the card](img/web-ui.png)
 
@@ -127,12 +131,14 @@ middle of a roast, the live view starts from the beginning of that roast.
 
 | Colour | Meaning |
 |---|---|
-| orange | starting |
-| blinking green | USB stick working, no WiFi (check `wifi_config.txt`) |
-| blue | WiFi connected |
-| cyan (teal) | Studio connected: the usual resting colour |
-| breathing orange ↔ red | roasting (the newest log is growing) |
-| yellow | writing to the card; the stick is briefly away from the roaster |
+| slow white pulse | starting (joining WiFi) |
+| dim green | ready, on WiFi |
+| purple | Studio connected |
+| dim amber | USB stick working, no WiFi (check `wifi_config.txt`) |
+| breathing red ↔ orange | roasting; faster in the last 30 seconds |
+| breathing blue | cooling |
+| breathing green | roast done (for 5 minutes) |
+| white | writing to the card; the stick is briefly away from the roaster |
 | blinking red | storage problem: the card is not formatted (FAT32), or the internal storage does not mount |
 
 ### Good to know
@@ -177,7 +183,7 @@ middle of a roast, the live view starts from the beginning of that roast.
 | Problem | What to do |
 |---|---|
 | Roaster says *USB error / check device* | Usually the FAT "dirty" flag, set when a computer did not eject the card. The dongle clears it at every start: replug it. Otherwise check the card is FAT32. |
-| LED blinks green | No WiFi: check `SSID`/`PSK` in `wifi_config.txt`. The stick works without WiFi. |
+| LED is amber | No WiFi: check `SSID`/`PSK` in `wifi_config.txt`. The stick works without WiFi. |
 | Studio does not find the dongle | Give the dongle a fixed address in your router and add `<ip> KaffelogicWM` to the PC's `hosts` file. |
 | Upload or delete says *busy* | The roaster wrote within the last 20 s (roasting or just finished). Try again after the roast. |
 | Something odd | `http://<ip>/log` shows what the dongle did, including any warning that the roaster tried to write while the stick was away. |
